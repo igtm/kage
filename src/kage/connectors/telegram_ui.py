@@ -36,6 +36,11 @@ choose the widget that helps the user scan or act:
   list in prose into buttons. Do not add generic follow-up options to a finished answer.
 - When there is a real, relevant URL the user is likely to open, make it a link
   button. Use a copy button for a short value the user actually needs to copy.
+- For multiple product photos or other images, keep each original image as a
+  separate JPEG/PNG file in KAGE_ARTIFACT_DIR. Telegram groups them into an
+  album automatically. Use a collage or slideshow block to place the photos
+  within your reply or give each image a caption. Reference the exact saved
+  filenames. Do not generate or combine images just to make a grid.
 - For explanations, keep the takeaway visible and use a details block for useful
   reasoning, steps, or examples. Use a quote block for a real excerpt when relevant.
 - Use plain text for a greeting, acknowledgement, or one-sentence factual answer.
@@ -58,6 +63,11 @@ Supported examples:
 ```telegram-ui
 {"type":"quote","text":"引用する本文","credit":"出典"}
 ```
+```telegram-ui
+{"type":"collage","caption":"商品画像","images":[{"file":"product-a.jpg","caption":"A"},{"file":"product-b.jpg","caption":"B"}]}
+```
+Use "slideshow" instead of "collage" for swipe-through photos. Each layout accepts
+2–10 uploaded images. Keep unreferenced deliverables in the same artifact directory.
 
 Reply buttons send the visible label as the next user input. Use natural-language
 labels. A button can also use kind "copy" with the text to copy (up to 256
@@ -147,9 +157,33 @@ class Quote(_WidgetModel):
     credit: _SHORT | None = None
 
 
-Widget = Annotated[Buttons | Table | Details | Quote, Field(discriminator="type")]
+class ImageReference(_WidgetModel):
+    file: Annotated[str, StringConstraints(min_length=1, max_length=255)]
+    caption: _SHORT | None = None
+
+    @model_validator(mode="after")
+    def _validate_filename(self) -> "ImageReference":
+        if (
+            self.file in {".", ".."}
+            or "/" in self.file
+            or "\\" in self.file
+            or any(unicodedata.category(char) == "Cc" for char in self.file)
+        ):
+            raise ValueError("Use the filename of an outgoing attachment")
+        return self
+
+
+class ImageLayout(_WidgetModel):
+    type: Literal["collage", "slideshow"]
+    caption: _SHORT | None = None
+    images: list[ImageReference] = Field(min_length=2, max_length=10)
+
+
+Widget = Annotated[
+    Buttons | Table | Details | Quote | ImageLayout, Field(discriminator="type")
+]
 _WIDGET = TypeAdapter(Widget)
-Part = str | Buttons | Table | Details | Quote
+Part = str | Buttons | Table | Details | Quote | ImageLayout
 
 
 def plain_text(part: Part) -> str:
@@ -168,6 +202,9 @@ def plain_text(part: Part) -> str:
         return "\n".join(" | ".join(row) for row in [part.headers, *part.rows])
     if isinstance(part, Details):
         return f"{part.summary}\n{part.text}"
+    if isinstance(part, ImageLayout):
+        labels = [image.caption or image.file for image in part.images]
+        return "\n".join(filter(None, [part.caption, *labels]))
     return f"{part.text}\n— {part.credit}" if part.credit else part.text
 
 
@@ -181,6 +218,8 @@ def rich_blocks(part: Part) -> list[dict]:
         return [rich_paragraph(part)]
     if isinstance(part, Buttons):
         return [rich_paragraph(part.text)]
+    if isinstance(part, ImageLayout):
+        return []
     if isinstance(part, Table):
         return [
             {
@@ -270,7 +309,11 @@ def parse_ui(text: str) -> list[Part] | None:
                         except (ValueError, RecursionError):
                             payload = None
                         if isinstance(payload, dict):
-                            caption = payload.get("text") or payload.get("summary")
+                            caption = (
+                                payload.get("text")
+                                or payload.get("summary")
+                                or payload.get("caption")
+                            )
                             if isinstance(caption, str) and caption.strip():
                                 parts.append(caption[:3000])
                 is_widget = False

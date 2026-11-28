@@ -260,3 +260,193 @@ def test_callback_is_bound_to_sender_message_and_expiry(connector, monkeypatch):
     future = time.time() + 8 * 24 * 60 * 60
     monkeypatch.setattr("kage.connectors.telegram_ui.time.time", lambda: future)
     assert connector._read_button_callback(query) is None
+
+
+def _image(tmp_path, filename):
+    from kage.connector_payload import ConnectorAttachment
+
+    path = tmp_path / filename
+    path.write_bytes(filename.encode())
+    return ConnectorAttachment.from_path(path)
+
+
+def _multipart_values(request):
+    from email import policy
+    from email.parser import BytesParser
+
+    headers = f"Content-Type: {request.get_header('Content-type')}\r\nMIME-Version: 1.0\r\n\r\n"
+    message = BytesParser(policy=policy.default).parsebytes(
+        headers.encode() + request.data
+    )
+    return {
+        part.get_param("name", header="Content-Disposition"): part.get_payload(
+            decode=True
+        )
+        for part in message.iter_parts()
+    }
+
+
+@pytest.mark.parametrize("layout", ["collage", "slideshow"])
+def test_native_layout_uses_outgoing_files_in_widget_order(
+    connector, tmp_path, monkeypatch, layout
+):
+    from kage.connector_payload import ConnectorMessage
+
+    first = _image(tmp_path, "first.jpg")
+    second = _image(tmp_path, "second.png")
+    other = _image(tmp_path, "notes.pdf")
+    widget = json.dumps(
+        {
+            "type": layout,
+            "caption": "商品画像",
+            "images": [
+                {"file": "second.png", "caption": "B"},
+                {"file": "first.jpg", "caption": "A"},
+            ],
+        }
+    )
+    requests = []
+
+    def open_request(request, **kwargs):
+        method = request.full_url.rsplit("/", 1)[-1]
+        requests.append(method)
+        fields = _multipart_values(request)
+        assert fields["message_thread_id"] == b"4"
+        if method == "sendRichMessage":
+            blocks = json.loads(fields["rich_message"])["blocks"]
+            assert [block["type"] for block in blocks] == [
+                "paragraph",
+                layout,
+                "paragraph",
+            ]
+            assert blocks[1]["caption"] == {"text": "商品画像"}
+            photos = blocks[1]["blocks"]
+            assert [photo["caption"]["text"] for photo in photos] == ["B", "A"]
+            assert photos[0]["photo"]["media"] == "attach://image_0"
+            assert fields["image_0"] == b"second.png"
+            assert fields["image_1"] == b"first.jpg"
+        else:
+            assert method == "sendDocument"
+            assert fields["document"] == b"notes.pdf"
+        return io.BytesIO(b'{"ok":true,"result":{"message_id":11}}')
+
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", open_request)
+    message = ConnectorMessage(
+        text=f"前\n```telegram-ui\n{widget}\n```\n後",
+        attachments=[first, second, other],
+    )
+    result = connector._post_reply(message, target=ReplyTarget("agent", "123", 4, True))
+    assert result.errors == []
+    assert result.uploaded_attachments == [second, first, other]
+    assert requests == ["sendRichMessage", "sendDocument"]
+
+
+def test_album_preserves_photo_order_and_keeps_documents_separate(
+    connector, tmp_path, monkeypatch
+):
+    from kage.connector_payload import ConnectorMessage
+
+    photos = [_image(tmp_path, f"photo-{i:02}.jpg") for i in range(11)]
+    document = _image(tmp_path, "spec.pdf")
+    messages = []
+
+    def open_request(request, **kwargs):
+        method = request.full_url.rsplit("/", 1)[-1]
+        fields = _multipart_values(request)
+        messages.append(method)
+        if method == "sendMediaGroup":
+            media = json.loads(fields["media"])
+            assert len(media) == 10
+            assert [
+                fields[item["media"].split("://")[1]].decode() for item in media
+            ] == [photo.name for photo in photos[:10]]
+            result = [{"message_id": i} for i in range(1, 11)]
+        else:
+            result = {"message_id": 12}
+        return io.BytesIO(json.dumps({"ok": True, "result": result}).encode())
+
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", open_request)
+    result = connector.send_message(ConnectorMessage(attachments=[*photos, document]))
+    assert result.uploaded_attachments == [*photos, document]
+    assert result.errors == []
+    assert messages == ["sendMediaGroup", "sendPhoto", "sendDocument"]
+
+
+def test_rejected_inline_layout_falls_back_to_album_in_place(
+    connector, tmp_path, monkeypatch
+):
+    from kage.connector_payload import ConnectorMessage
+
+    first = _image(tmp_path, "first.jpg")
+    second = _image(tmp_path, "second.jpg")
+    widget = '{"type":"collage","caption":"商品","images":[{"file":"first.jpg"},{"file":"second.jpg"}]}'
+    completed = []
+
+    def open_request(request, **kwargs):
+        method = request.full_url.rsplit("/", 1)[-1]
+        if method == "sendRichMessage":
+            completed.append(method)
+            raise urllib.error.HTTPError(
+                request.full_url, 400, "unsupported rich input", {}, io.BytesIO(b"{}")
+            )
+        if method == "sendMediaGroup":
+            completed.append(method)
+            payload = [{"message_id": 10}, {"message_id": 11}]
+        else:
+            completed.append(json.loads(request.data)["text"])
+            payload = {"message_id": 12}
+        return io.BytesIO(json.dumps({"ok": True, "result": payload}).encode())
+
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", open_request)
+    message = ConnectorMessage(
+        text=f"前\n```telegram-ui\n{widget}\n```\n後", attachments=[first, second]
+    )
+    result = connector._post_reply(message)
+    assert result.uploaded_attachments == [first, second]
+    assert result.errors == []
+    assert completed == ["sendRichMessage", "前", "商品", "sendMediaGroup", "後"]
+
+
+def test_album_does_not_retry_after_uncertain_delivery(
+    connector, tmp_path, monkeypatch
+):
+    from kage.connector_payload import ConnectorMessage
+
+    photos = [_image(tmp_path, "a.jpg"), _image(tmp_path, "b.jpg")]
+    post = MagicMock(side_effect=TimeoutError)
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", post)
+    result = connector.send_message(ConnectorMessage(attachments=photos))
+    assert result.skipped_attachments == photos
+    assert result.errors
+    post.assert_called_once()
+
+
+def test_layout_cannot_load_files_outside_outgoing_attachments(
+    connector, tmp_path, monkeypatch
+):
+    from kage.connector_payload import ConnectorMessage
+
+    available = _image(tmp_path, "allowed.jpg")
+    _image(tmp_path, "unlisted.jpg")
+    widget = (
+        '{"type":"slideshow","images":[{"file":"unlisted.jpg"},{"file":"allowed.jpg"}]}'
+    )
+    requests = []
+
+    def open_request(request, **kwargs):
+        requests.append(request)
+        fields = _multipart_values(request)
+        assert fields["image_0"] == b"allowed.jpg"
+        assert "image_1" not in fields
+        return io.BytesIO(b'{"ok":true,"result":{"message_id":1}}')
+
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", open_request)
+    message = ConnectorMessage(
+        text=f"```telegram-ui\n{widget}\n```", attachments=[available]
+    )
+    result = connector._post_reply(message)
+    assert result.uploaded_attachments == [available]
+    assert len(requests) == 1
+    assert parse_ui(
+        '```telegram-ui\n{"type":"collage","images":[{"file":"../unlisted.jpg"},{"file":"allowed.jpg"}]}\n```'
+    ) == ["Some Telegram elements could not be displayed."]
