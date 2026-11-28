@@ -334,6 +334,8 @@ The Telegram system prompt uses rich UI by default for substantive replies, such
 
 If Telegram rejects the rich message format, kage preserves the order using text and a standard inline keyboard. Reply buttons can be used once by their intended recipient and expire after seven days.
 
+Telegram groups consecutive JPEG/PNG attachments into native photo albums of up to 10 images. To place images between paragraphs, the AI can output a `collage` or `slideshow` block using the filenames of outgoing artifacts. If Telegram rejects an inline layout, the photos are sent as an album or individual images.
+
 ### Proactive conversation follow-up
 
 kage can infer an interest from a recent conversation, finish the relevant research, and send useful developments back to the same chat. For example, if a vacuum cleaner you discussed drops into your price range, kage can compare it with a newer model before advising you.

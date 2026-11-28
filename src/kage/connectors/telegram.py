@@ -4,6 +4,7 @@ import mimetypes
 import sqlite3
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 import urllib.error
 import urllib.request
@@ -29,6 +30,7 @@ from .telegram_ui import (
     ButtonAction,
     ButtonActions,
     Buttons,
+    ImageLayout,
     Part,
     ReplyTarget,
     button_rows,
@@ -39,6 +41,7 @@ from .telegram_ui import (
 
 LONG_POLL_TIMEOUT = 50
 OFFSET_MAX_AGE = 6 * 24 * 60 * 60
+MAX_IMAGE_BATCH_BYTES = 32 * 1024 * 1024
 
 
 class TelegramConnector(BaseConnector):
@@ -804,6 +807,12 @@ class TelegramConnector(BaseConnector):
             },
             method="POST",
         )
+        return self._read_ui_response(request, timeout=timeout)
+
+    @staticmethod
+    def _read_ui_response(
+        request: urllib.request.Request, *, timeout: float
+    ) -> dict | None:
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = json.loads(response.read())
@@ -811,7 +820,7 @@ class TelegramConnector(BaseConnector):
             exc.close()
             # These are definitive rejections. A timeout or server failure may
             # have happened after delivery, so avoid retrying as a new message.
-            return {"ok": False} if exc.code in (400, 404) else None
+            return {"ok": False} if exc.code in (400, 404, 413) else None
         except (OSError, HTTPException, ValueError):
             return None
         return data if isinstance(data, dict) else None
@@ -829,18 +838,22 @@ class TelegramConnector(BaseConnector):
         return (
             response is not None
             and response.get("ok") is False
-            and response.get("error_code") in (None, 400, 404)
+            and response.get("error_code") in (None, 400, 404, 413)
         )
 
     def _send_ui_message(
         self,
         method: str,
         body: dict,
-        target: ReplyTarget,
+        target: ReplyTarget | None,
+        *,
+        files: dict[str, ConnectorAttachment] | None = None,
     ) -> dict | None:
         payload = {"chat_id": self.config.chat_id, **body}
-        if target.thread_id is not None:
+        if target is not None and target.thread_id is not None:
             payload["message_thread_id"] = target.thread_id
+        if files:
+            return self._post_ui_files(method, payload, files)
         return self._post_ui_json(method, payload)
 
     def _store_button_actions(
@@ -856,11 +869,20 @@ class TelegramConnector(BaseConnector):
             delivery.errors.append("Failed to save Telegram reply buttons.")
 
     def _send_rich_ui(
-        self, parts: list[Part], target: ReplyTarget, delivery: ConnectorDelivery
-    ) -> None:
+        self,
+        parts: list[Part],
+        target: ReplyTarget,
+        delivery: ConnectorDelivery,
+        attachments: list[ConnectorAttachment],
+    ) -> set[ConnectorAttachment]:
         native = []
         actions = []
-        for part in parts:
+        files: dict[str, ConnectorAttachment] = {}
+        layouts = self._resolve_layout_images(parts, attachments)
+        for index, part in enumerate(parts):
+            if isinstance(part, ImageLayout):
+                self._append_layout_blocks(native, files, part, layouts[index])
+                continue
             native.extend(rich_blocks(part))
             if isinstance(part, Buttons):
                 rows, callbacks = button_rows(
@@ -873,21 +895,34 @@ class TelegramConnector(BaseConnector):
                 actions.extend(callbacks)
 
         if (
-            len(native) <= 32
+            0 < len(native) <= 32
             and len(json.dumps(native, ensure_ascii=False).encode()) <= 24000
+            and sum(attachment.size_bytes for attachment in files.values())
+            <= MAX_IMAGE_BATCH_BYTES
         ):
             response = self._send_ui_message(
-                "sendRichMessage", {"rich_message": {"blocks": native}}, target
+                "sendRichMessage",
+                {"rich_message": {"blocks": native}},
+                target,
+                files=files,
             )
             if message_id := self._ui_message_id(response):
-                delivery.posted_message_id = message_id
+                self._record_uploaded_photos(message_id, list(files.values()), delivery)
                 self._store_button_actions(message_id, target, actions, delivery)
-                return
+                return set(files.values())
             if not self._ui_rejected(response):
                 delivery.errors.append("Failed to send a Telegram message chunk.")
-                return
+                delivery.skipped_attachments.extend(files.values())
+                return set(files.values())
 
-        for part in parts:
+        for index, part in enumerate(parts):
+            if isinstance(part, ImageLayout):
+                if part.caption:
+                    self._send_plain_text(part.caption, target, delivery)
+                elif not layouts[index]:
+                    self._send_plain_text(plain_text(part), target, delivery)
+                self._send_attachment_items(layouts[index], target, delivery)
+                continue
             if isinstance(part, Buttons):
                 rows, callbacks = button_rows(
                     part,
@@ -913,6 +948,7 @@ class TelegramConnector(BaseConnector):
                         )
                         continue
             self._send_plain_text(plain_text(part), target, delivery)
+        return set(files.values())
 
     def _send_plain_text(
         self, text: str, target: ReplyTarget | None, delivery: ConnectorDelivery
@@ -928,6 +964,180 @@ class TelegramConnector(BaseConnector):
             else:
                 delivery.errors.append("Failed to send a Telegram message chunk.")
 
+    def _post_ui_files(
+        self, method: str, payload: dict, files: dict[str, ConnectorAttachment]
+    ) -> dict | None:
+        boundary = f"kage-{uuid4().hex}"
+        fields = {
+            key: json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+            for key, value in payload.items()
+        }
+        try:
+            body = self._build_multipart_body(fields, files, boundary)
+        except OSError:
+            # No request was made; fall back to whichever files remain readable.
+            return {"ok": False}
+        request = urllib.request.Request(
+            f"{self.api_base}/{method}",
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "kage-connector",
+            },
+            method="POST",
+        )
+        return self._read_ui_response(request, timeout=60)
+
+    def _resolve_layout_images(
+        self, parts: list[Part], attachments: list[ConnectorAttachment]
+    ) -> dict[int, list[tuple[ConnectorAttachment, str | None]]]:
+        counts = Counter(attachment.name for attachment in attachments)
+        available = {
+            attachment.name: attachment
+            for attachment in attachments
+            if counts[attachment.name] == 1 and self._should_send_as_photo(attachment)
+        }
+        selections = {}
+        for index, part in enumerate(parts):
+            if isinstance(part, ImageLayout):
+                images = [
+                    (attachment, image.caption)
+                    for image in part.images
+                    if (attachment := available.pop(image.file, None)) is not None
+                ]
+                selections[index] = images
+        return selections
+
+    @staticmethod
+    def _append_layout_blocks(
+        native: list[dict],
+        files: dict[str, ConnectorAttachment],
+        layout: ImageLayout,
+        images: list[tuple[ConnectorAttachment, str | None]],
+    ) -> None:
+        blocks = []
+        for attachment, caption in images:
+            field = f"image_{len(files)}"
+            files[field] = attachment
+            block = {
+                "type": "photo",
+                "photo": {"type": "photo", "media": f"attach://{field}"},
+            }
+            if caption:
+                block["caption"] = {"text": caption}
+            blocks.append(block)
+
+        if len(blocks) > 1:
+            group = {"type": layout.type, "blocks": blocks}
+            if layout.caption:
+                group["caption"] = {"text": layout.caption}
+            native.append(group)
+        else:
+            if layout.caption:
+                native.extend(rich_blocks(layout.caption))
+            native.extend(blocks)
+
+    def _record_uploaded_photos(
+        self,
+        message_id: str,
+        attachments: list[ConnectorAttachment],
+        delivery: ConnectorDelivery,
+    ) -> None:
+        delivery.posted_message_id = message_id
+        delivery.uploaded_attachments.extend(attachments)
+
+    def _send_photo_batch(
+        self,
+        photos: list[tuple[ConnectorAttachment, str | None]],
+        target: ReplyTarget | None,
+        delivery: ConnectorDelivery,
+    ) -> None:
+        if len(photos) > 1:
+            files = {}
+            media = []
+            for index, (attachment, caption) in enumerate(photos):
+                field = f"image_{index}"
+                files[field] = attachment
+                photo = {"type": "photo", "media": f"attach://{field}"}
+                if caption:
+                    photo["caption"] = caption
+                media.append(photo)
+            response = self._send_ui_message(
+                "sendMediaGroup", {"media": media}, target, files=files
+            )
+            messages = (
+                response.get("result")
+                if response and response.get("ok") is True
+                else None
+            )
+            if (
+                isinstance(messages, list)
+                and len(messages) == len(photos)
+                and all(
+                    isinstance(message, dict) and message.get("message_id")
+                    for message in messages
+                )
+            ):
+                self._record_uploaded_photos(
+                    str(messages[-1]["message_id"]), list(files.values()), delivery
+                )
+                return
+            if not self._ui_rejected(response):
+                delivery.skipped_attachments.extend(files.values())
+                delivery.errors.append("Could not confirm Telegram album delivery.")
+                return
+        for attachment, caption in photos:
+            self._send_one_attachment(attachment, caption, target, delivery)
+
+    def _send_attachment_items(
+        self,
+        items: list[tuple[ConnectorAttachment, str | None]],
+        target: ReplyTarget | None,
+        delivery: ConnectorDelivery,
+    ) -> None:
+        photos: list[tuple[ConnectorAttachment, str | None]] = []
+        batch_bytes = 0
+        for attachment, caption in items:
+            is_photo = self._should_send_as_photo(attachment)
+            if photos and (
+                not is_photo
+                or len(photos) == 10
+                or batch_bytes + attachment.size_bytes > MAX_IMAGE_BATCH_BYTES
+            ):
+                self._send_photo_batch(photos, target, delivery)
+                photos = []
+                batch_bytes = 0
+            if is_photo:
+                photos.append((attachment, caption))
+                batch_bytes += attachment.size_bytes
+            else:
+                self._send_one_attachment(attachment, caption, target, delivery)
+
+        if photos:
+            self._send_photo_batch(photos, target, delivery)
+
+    def _send_one_attachment(
+        self,
+        attachment: ConnectorAttachment,
+        caption: str | None,
+        target: ReplyTarget | None,
+        delivery: ConnectorDelivery,
+    ) -> None:
+        options = {}
+        if target is not None and target.thread_id is not None:
+            options["thread_id"] = target.thread_id
+        if caption:
+            options["caption"] = caption
+        message_id, error = self._send_attachment(attachment, **options)
+        if message_id:
+            delivery.posted_message_id = message_id
+            delivery.uploaded_attachments.append(attachment)
+        else:
+            delivery.skipped_attachments.append(attachment)
+            delivery.errors.append(
+                error or f"Failed to upload Telegram attachment: {attachment.name}"
+            )
+
     def _post_reply(
         self,
         message: str | ConnectorMessage,
@@ -941,6 +1151,7 @@ class TelegramConnector(BaseConnector):
         delivery = ConnectorDelivery()
         ui = ui if ui is not None else parse_ui(text)
 
+        used: set[ConnectorAttachment] = set()
         if ui is not None:
             if target is None:
                 chat_id = str(self.config.chat_id)
@@ -956,29 +1167,15 @@ class TelegramConnector(BaseConnector):
                 "\n\n".join(plain_text(part) for part in ui),
                 run_id=payload.run_id,
             )
-            self._send_rich_ui(ui, target, delivery)
+            used = self._send_rich_ui(ui, target, delivery, attachments)
         elif text:
             self._log_history("Assistant", text, run_id=payload.run_id)
             self._send_plain_text(text, target, delivery)
 
-        for attachment in attachments:
-            if target is not None and target.thread_id is not None:
-                msg_id, error = self._send_attachment(
-                    attachment, thread_id=target.thread_id
-                )
-            else:
-                msg_id, error = self._send_attachment(attachment)
-            if msg_id:
-                delivery.posted_message_id = msg_id
-                delivery.uploaded_attachments.append(attachment)
-                continue
-            delivery.skipped_attachments.append(attachment)
-            if error:
-                delivery.errors.append(error)
-            else:
-                delivery.errors.append(
-                    f"Failed to upload Telegram attachment: {attachment.name}"
-                )
+        remaining = [
+            (attachment, None) for attachment in attachments if attachment not in used
+        ]
+        self._send_attachment_items(remaining, target, delivery)
         return delivery
 
     @staticmethod
@@ -1033,6 +1230,7 @@ class TelegramConnector(BaseConnector):
         attachment: ConnectorAttachment,
         *,
         thread_id: int | None = None,
+        caption: str | None = None,
     ) -> tuple[str | None, str | None]:
         as_photo = self._should_send_as_photo(attachment)
         method = "sendPhoto" if as_photo else "sendDocument"
@@ -1041,12 +1239,11 @@ class TelegramConnector(BaseConnector):
         fields = {"chat_id": str(self.config.chat_id)}
         if thread_id is not None:
             fields["message_thread_id"] = str(thread_id)
+        if caption:
+            fields["caption"] = caption
         try:
             data = self._build_multipart_body(
-                fields,
-                field_name,
-                attachment,
-                boundary,
+                fields, {field_name: attachment}, boundary
             )
         except OSError as exc:
             return None, str(exc)
@@ -1081,8 +1278,7 @@ class TelegramConnector(BaseConnector):
     @staticmethod
     def _build_multipart_body(
         fields: dict[str, str],
-        file_field: str,
-        attachment: ConnectorAttachment,
+        files: dict[str, ConnectorAttachment],
         boundary: str,
     ) -> bytes:
         chunks: list[bytes] = []
@@ -1100,21 +1296,24 @@ class TelegramConnector(BaseConnector):
                 ]
             )
 
-        mime_type = (
-            mimetypes.guess_type(attachment.name)[0] or "application/octet-stream"
-        )
-        filename = attachment.name.replace('"', "_")
-        chunks.extend(
-            [
-                b"--" + boundary_bytes + b"\r\n",
-                (
-                    f'Content-Disposition: form-data; name="{file_field}"; '
-                    f'filename="{filename}"\r\n'
-                ).encode("utf-8"),
-                f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8"),
-                attachment.path.read_bytes(),
-                b"\r\n",
-                b"--" + boundary_bytes + b"--\r\n",
-            ]
-        )
+        for file_field, attachment in files.items():
+            mime_type = (
+                mimetypes.guess_type(attachment.name)[0] or "application/octet-stream"
+            )
+            filename = attachment.name.translate(
+                str.maketrans({'"': "_", "\\": "_", "\r": "_", "\n": "_"})
+            )
+            chunks.extend(
+                [
+                    b"--" + boundary_bytes + b"\r\n",
+                    (
+                        f'Content-Disposition: form-data; name="{file_field}"; '
+                        f'filename="{filename}"\r\n'
+                    ).encode("utf-8"),
+                    f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8"),
+                    attachment.path.read_bytes(),
+                    b"\r\n",
+                ]
+            )
+        chunks.append(b"--" + boundary_bytes + b"--\r\n")
         return b"".join(chunks)

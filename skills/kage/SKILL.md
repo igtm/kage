@@ -153,6 +153,8 @@ Telegram replies use recent messages from the same chat and bound agent across p
 
 Use rich UI by default for substantive Telegram replies. Use a table for comparisons and reply buttons for concrete choices, even if the user did not request special formatting. Place a standalone `telegram-ui` JSON fence where the widget belongs. Use `buttons` with a caption and rows of `reply`, `link`, `copy`, or `web_app` buttons, or use `table`, `quote`, and `details` blocks. A reply button's label becomes the next user input. For a Mini App button, use the HTTPS URL of an existing application. Native WebView launch is available in private Bot chats.
 
+For multiple images, save each JPEG/PNG separately in `KAGE_ARTIFACT_DIR` so Telegram can group the outgoing photos into an album. Use a `collage` or `slideshow` widget with exact outgoing filenames to place photos in the reply body.
+
 ### Proactive conversation follow-up
 
 Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector's bound agent infer recent interests and research changes worth sharing in the original chat. The existing `kage cron run` starts due research after six hours of user inactivity and stretches rechecks to 1, 3, 7, 14 and then 30 days. Follow-up stays off unless explicitly enabled with a TOML boolean.
