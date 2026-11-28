@@ -307,7 +307,7 @@ agent run 内では、`KAGE_RUN_ID` からDBで権威的に解決した agent �
 
 双方向チャットを有効にする場合、各コネクターで **どちらか一方だけ** を選んでください。
 
-- `poll = true` — cron/launchd 経由で 1 分ごとにメッセージを取得します。
+- `poll = true` — cron/launchd 経由で 1 分ごとにメッセージを取得します。Telegram では返信の生成中に「入力中…」と表示されます。
 - `realtime = true` — Discord のみ。Gateway WebSocket で即時受信し、入力中表示の上で即座に返信します。
 
 すでに crontab に `kage cron run` が登録されている場合、リアルタイムリスナーは自動的に管理されます。`realtime = true` に設定してから最大 1 分で起動し、`realtime = true` を外すと次の cron 実行時に停止します。手動で管理する場合は以下のコマンドを使います。
