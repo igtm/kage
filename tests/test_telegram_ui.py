@@ -450,3 +450,298 @@ def test_layout_cannot_load_files_outside_outgoing_attachments(
     assert parse_ui(
         '```telegram-ui\n{"type":"collage","images":[{"file":"../unlisted.jpg"},{"file":"allowed.jpg"}]}\n```'
     ) == ["Some Telegram elements could not be displayed."]
+
+
+def _ui(**payload):
+    return f"```telegram-ui\n{json.dumps(payload, ensure_ascii=False)}\n```"
+
+
+def test_rich_markdown_maps_math_and_anchors(connector, monkeypatch):
+    post = MagicMock(return_value={"ok": True, "result": {"message_id": 32}})
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    text = "\n\n".join(
+        [
+            "## おでかけ",
+            "**東京駅**で集合。[地図へ](#station)",
+            "3. 新幹線\n4. 徒歩",
+            "```python\nprint(1)\n```",
+            "---",
+            _ui(type="anchor", name="station"),
+            _ui(
+                type="map", latitude=35.68, longitude=139.76, zoom=15, caption="東京駅"
+            ),
+            _ui(type="math", expression="x^2"),
+        ]
+    )
+
+    result = connector._post_reply(text)
+    method, payload = post.call_args.args
+    blocks = payload["rich_message"]["blocks"]
+    assert result.posted_message_id == "32"
+    assert method == "sendRichMessage"
+    assert [block["type"] for block in blocks] == [
+        "heading",
+        "paragraph",
+        "list",
+        "pre",
+        "divider",
+        "anchor",
+        "map",
+        "mathematical_expression",
+    ]
+    assert blocks[1]["text"][0] == {"type": "bold", "text": "東京駅"}
+    assert blocks[1]["text"][2]["anchor_name"] == "station"
+    assert blocks[2]["items"][0]["value"] == 3
+    assert blocks[3]["language"] == "python"
+    assert blocks[6]["location"] == {"latitude": 35.68, "longitude": 139.76}
+
+
+def test_media_and_video_gallery_upload_each_attachment_once(
+    connector, tmp_path, monkeypatch
+):
+    from kage.connector_payload import ConnectorMessage
+
+    attachments = [
+        _image(tmp_path, name)
+        for name in (
+            "clip.mp4",
+            "photo.jpg",
+            "sound.mp3",
+            "note.ogg",
+            "anim.gif",
+            "notes.pdf",
+        )
+    ]
+    media = _ui(
+        type="slideshow",
+        images=[{"file": "photo.jpg"}, {"file": "clip.mp4", "kind": "video"}],
+    )
+    rest = [
+        _ui(type="media", kind=kind, file=file, caption="説明")
+        for kind, file in (
+            ("audio", "sound.mp3"),
+            ("voice_note", "note.ogg"),
+            ("animation", "anim.gif"),
+            ("document", "notes.pdf"),
+        )
+    ]
+
+    def post(request, **kwargs):
+        fields = _multipart_values(request)
+        assert request.full_url.endswith("/sendRichMessage")
+        blocks = json.loads(fields["rich_message"])["blocks"]
+        assert [block["type"] for block in blocks] == [
+            "slideshow",
+            "audio",
+            "voice_note",
+            "animation",
+            "document",
+        ]
+        assert [item["type"] for item in blocks[0]["blocks"]] == ["photo", "video"]
+        uploaded = set()
+        for block in [*blocks[0]["blocks"], *blocks[1:]]:
+            source = block[block["type"]]["media"].removeprefix("attach://")
+            uploaded.add(fields[source])
+        assert uploaded == {attachment.name.encode() for attachment in attachments}
+        return io.BytesIO(b'{"ok":true,"result":{"message_id":10}}')
+
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", post)
+    result = connector._post_reply(
+        ConnectorMessage("\n".join([media, *rest]), attachments)
+    )
+    assert set(result.uploaded_attachments) == set(attachments)
+    assert result.errors == []
+
+
+def test_rejected_video_block_falls_back_to_native_video(
+    connector, tmp_path, monkeypatch
+):
+    from kage.connector_payload import ConnectorMessage
+
+    attachment = _image(tmp_path, "film.mp4")
+    post = MagicMock(
+        side_effect=[{"ok": False}, {"ok": True, "result": {"message_id": 41}}]
+    )
+    monkeypatch.setattr(connector, "_post_ui_files", post)
+    result = connector._post_reply(
+        ConnectorMessage(
+            _ui(type="media", kind="video", file="film.mp4", caption="動画"),
+            [attachment],
+        ),
+        target=ReplyTarget("agent", "123", 101, True),
+    )
+    assert [call.args[0] for call in post.call_args_list] == [
+        "sendRichMessage",
+        "sendVideo",
+    ]
+    assert post.call_args.args[1]["message_thread_id"] == 101
+    assert post.call_args.args[2] == {"video": attachment}
+    assert result.uploaded_attachments == [attachment]
+
+
+def test_widget_and_checklist_remain_in_order(connector, monkeypatch):
+    connector.config.business_connection_id = "business-id"
+    post = MagicMock(return_value={"ok": True, "result": {"message_id": 10}})
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    widget = _ui(type="widget", html="<strong>要点</strong>", fallback="要点")
+    checklist = _ui(type="checklist", title="準備", items=["予約", "持ち物"])
+    result = connector._post_reply(f"前\n{widget}\n{checklist}\n後")
+    assert result.errors == []
+    assert [call.args[0] for call in post.call_args_list] == [
+        "sendRichMessage",
+        "sendWidget",
+        "sendChecklist",
+        "sendRichMessage",
+    ]
+    assert post.call_args_list[1].args[1]["caption"] == "要点"
+    business = post.call_args_list[2].args[1]
+    assert business["business_connection_id"] == "business-id"
+    assert business["checklist"]["tasks"] == [
+        {"id": 1, "text": "予約"},
+        {"id": 2, "text": "持ち物"},
+    ]
+    assert business["checklist"]["others_can_mark_tasks_as_done"] is True
+
+
+def test_private_checklist_uses_html_and_group_widget_falls_back(
+    connector, monkeypatch
+):
+    post = MagicMock(return_value={"ok": True, "result": {"message_id": 10}})
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    plain = MagicMock(return_value="20")
+    monkeypatch.setattr(connector, "_send_text_chunk", plain)
+    checklist = _ui(type="checklist", title="準備", items=["<確認>"])
+    assert connector._post_reply(checklist).posted_message_id == "10"
+    body = post.call_args.args[1]
+    assert post.call_args.args[0] == "sendWidget"
+    assert "&lt;確認&gt;" in body["html"] and "localStorage" in body["html"]
+    widget = _ui(type="widget", html="<p>要点</p>", fallback="要点")
+    assert (
+        connector._post_reply(
+            widget, target=ReplyTarget("agent", "123", None, False)
+        ).posted_message_id
+        == "20"
+    )
+    plain.assert_called_once_with("要点")
+
+
+def test_rich_drafts_publish_only_marked_answer_and_reuse_the_id(monkeypatch):
+    import queue
+
+    from kage.connectors.telegram_draft import (
+        ReplyDraft,
+        preview_blocks,
+        strip_preview_markers,
+    )
+
+    messages = queue.Queue()
+
+    def send(body):
+        messages.put(body)
+        return {"ok": True, "result": True}
+
+    monkeypatch.setattr("kage.connectors.telegram_draft.DRAFT_INTERVAL", 0.01)
+    draft = ReplyDraft(send)
+    draft.start()
+    try:
+        draft.feed("<think>internal\n<telegram-preview>\nsecret\n</think>\n")
+        draft.feed("<telegram-prev")
+        draft.feed("iew>\n## 結果\n\n")
+        first = messages.get(timeout=2)
+        draft.feed('確認済みです。\n```telegram-ui\n{"html":')
+        second = messages.get(timeout=2)
+    finally:
+        draft.close()
+
+    assert first["draft_id"] == second["draft_id"]
+    assert first["rich_message"]["blocks"] == [
+        {"type": "heading", "text": "結果", "size": 2}
+    ]
+    assert second["rich_message"]["blocks"][-1] == {
+        "type": "paragraph",
+        "text": "確認済みです。",
+    }
+    assert (
+        preview_blocks("tool output before markers\n<telegram-preview>\ninternal") == []
+    )
+    assert (
+        strip_preview_markers("<telegram-preview>\n最終結果\n</telegram-preview>")
+        == "最終結果"
+    )
+
+
+def test_native_rich_reply_formats_markdown_in_prose_and_widget_caption(
+    connector, monkeypatch
+):
+    post = MagicMock(return_value={"ok": True, "result": {"message_id": 73}})
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    panel = _ui(
+        type="buttons", text="**次の操作**", rows=[[{"kind": "reply", "label": "続く"}]]
+    )
+    connector._post_reply("🐈 **重要**な `kage`\n" + panel)
+
+    blocks = post.call_args.args[1]["rich_message"]["blocks"]
+    assert blocks[0]["text"] == [
+        "🐈 ",
+        {"type": "bold", "text": "重要"},
+        "な ",
+        {"type": "code", "text": "kage"},
+    ]
+    assert blocks[1]["text"] == [{"type": "bold", "text": "次の操作"}]
+
+
+def test_rich_rejection_preserves_bold_and_code_in_message_entities(
+    connector, monkeypatch
+):
+    post = MagicMock(
+        side_effect=[{"ok": False}, {"ok": True, "result": {"message_id": 73}}]
+    )
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    result = connector._post_reply(
+        "🐈 **重要**な `kage`", target=ReplyTarget("agent", "123", 42, True)
+    )
+
+    assert result.posted_message_id == "73"
+    assert post.call_args.args == (
+        "sendMessage",
+        {
+            "chat_id": "123",
+            "message_thread_id": 42,
+            "text": "🐈 重要な kage",
+            "entities": [
+                {"type": "bold", "offset": 3, "length": 2},
+                {"type": "code", "offset": 7, "length": 4},
+            ],
+        },
+    )
+
+
+def test_when_telegram_rejects_entities_fallback_removes_markup(connector, monkeypatch):
+    post = MagicMock(return_value={"ok": False})
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    plain = MagicMock(return_value="73")
+    monkeypatch.setattr(connector, "_send_text_chunk", plain)
+
+    result = connector._post_reply("**見出し**と `code`")
+    assert result.errors == []
+    assert [call.args[0] for call in post.call_args_list] == [
+        "sendRichMessage",
+        "sendMessage",
+    ]
+    plain.assert_called_once_with("見出しと code")
+
+
+def test_long_formatted_text_keeps_emoji_and_rebases_entities():
+    from kage.connectors.telegram_markdown import formatted_messages
+
+    chunks = formatted_messages("A **" + "🐈" * 2200 + "**")
+    assert chunks == [
+        {
+            "text": "A " + "🐈" * 1999,
+            "entities": [{"type": "bold", "offset": 2, "length": 3998}],
+        },
+        {
+            "text": "🐈" * 201,
+            "entities": [{"type": "bold", "offset": 0, "length": 402}],
+        },
+    ]

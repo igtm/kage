@@ -2580,6 +2580,25 @@ def doctor():
                     if is_ja
                     else "Use a TOML boolean for enabled",
                 )
+            if (
+                c_type == "telegram"
+                and (business_id := c_dict.get("business_connection_id")) is not None
+            ):
+                key = f"connectors.{c_name}.business_connection_id"
+                if isinstance(business_id, str) and business_id.strip():
+                    ok(
+                        key,
+                        "Business チェックリスト用の接続 ID が設定されています"
+                        if is_ja
+                        else "Business connection ID configured for checklists",
+                    )
+                else:
+                    warn(
+                        key,
+                        "空でない接続 ID を文字列で指定してください"
+                        if is_ja
+                        else "Use a non-empty business connection ID string",
+                    )
             if is_poll and is_realtime:
                 warn(
                     f"connectors.{c_name}",
@@ -3023,16 +3042,18 @@ poll = false
 realtime = true   # long polling; use poll = true and realtime = false for cron polling
 bot_token = "YOUR_BOT_TOKEN"
 chat_id = "YOUR_CHAT_ID"
+# business_connection_id = "YOUR_BUSINESS_CONNECTION_ID"  # optional native checklists
 system_prompt = "Optional additional instructions for this connector"
 agent = "kage"            # bind to an [agents.<name>] table to isolate context
 ```
 
 > **Realtime**: `kage cron run` starts the listener automatically, or run `kage connector realtime start my_telegram`. Use a dedicated bot token for each realtime connector and disable any webhook for that bot before switching to long polling.
 > **⚠️ Security**: `poll = true` or `realtime = true` allows anyone in the chat to interact with the AI, which has full access to your PC. Task notifications (via `notify_connectors`) work even with both chat modes disabled.
-> **Typing indicator**: Telegram displays a typing indicator while generating a reply to a polled message.
+> **Reply progress**: Telegram shows a typing indicator during generation. Private chats also show draft previews when the provider streams the reply.
 > **Conversation history**: Telegram replies use recent messages from the same chat and agent across polls. Set `history_limit` to control the number of previous messages.
 > **Rich replies**: The Telegram system prompt uses `telegram-ui` blocks by default for substantive replies, such as tables for comparisons and buttons for choices. Mini App buttons open existing HTTPS web apps in private Bot chats. Reply buttons work in poll and realtime modes.
-> **Photos**: Image attachments are grouped into Telegram albums. The AI can place a `collage` or `slideshow` of outgoing JPEG/PNG files within a rich reply.
+> **Media and maps**: Image attachments are grouped into Telegram albums. Rich replies support maps, embedded files and photos or MP4 in a `collage` or `slideshow`.
+> **Widgets and checklists**: Private chats support self-contained HTML widgets. Set `business_connection_id` for native Business checklists. Private chats can otherwise use a checklist widget whose state stays on the device.
 > **Follow-up**: Set `[connectors.my_telegram.follow_up]` with `enabled = true` to opt this chat into proactive research based on recent conversations. Existing `kage cron run` ticks only dispatch due checks.
 > **Artifacts**: Connector-aware runs export `KAGE_ARTIFACT_DIR` as a workspace-local staging directory (for example `.kage/tmp/connector-artifacts/<run_id>`). Incoming connector attachments are downloaded to `KAGE_ARTIFACT_DIR/incoming` for that run, and Telegram uploads every top-level file left in `KAGE_ARTIFACT_DIR` with the text reply or task notification, so leave only the intended final deliverables there and delete source Markdown/Marp/HTML, downloaded images, and other intermediate assets unless the user explicitly asked for them.
 > **Long-running requests**: From connector chat, use `kage dispatch --name <label> --prompt <instructions>` for detached one-off agent work. The child inherits the DB-anchored agent and uses a verified COMPLETE / CONTINUE / BLOCKED contract. Pending remote work continues in the same run for up to three provider turns; unresolved work is never reported as successful completion.

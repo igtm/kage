@@ -1,3 +1,5 @@
+import codecs
+import io
 import json
 import os
 import re
@@ -325,6 +327,21 @@ def _notify_connectors(
             connector.send_message(payload)
 
 
+def _output_chunks(stream, *, incremental: bool):
+    if not incremental:
+        yield from stream
+        return
+    decoder = io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder(stream.encoding)(errors=stream.errors),
+        translate=True,
+    )
+    while data := stream.buffer.read1(4096):
+        if chunk := decoder.decode(data):
+            yield chunk
+    if chunk := decoder.decode(b"", final=True):
+        yield chunk
+
+
 def _pump_stream(
     stream,
     stream_name: str,
@@ -333,16 +350,13 @@ def _pump_stream(
     events_lock: threading.Lock,
     state: dict,
     state_lock: threading.Lock,
+    on_output: Callable[[str], None] | None = None,
 ):
     if stream is None:
         return
 
     with raw_path.open("a", encoding="utf-8", errors="replace") as raw_file:
-        while True:
-            chunk = stream.readline()
-            if chunk == "":
-                break
-
+        for chunk in _output_chunks(stream, incremental=on_output is not None):
             raw_file.write(chunk)
             raw_file.flush()
 
@@ -361,6 +375,8 @@ def _pump_stream(
                 state[f"{stream_name}_chunks"].append(chunk)
                 state[f"{stream_name}_bytes"] += len(chunk.encode("utf-8"))
                 state["last_output_at"] = event["ts"]
+            if on_output is not None:
+                on_output(chunk)
 
     try:
         stream.close()
@@ -368,7 +384,9 @@ def _pump_stream(
         pass
 
 
-def _stream_process_output(proc: subprocess.Popen, exec_id: str) -> dict:
+def _stream_process_output(
+    proc: subprocess.Popen, exec_id: str, on_stdout: Callable[[str], None] | None = None
+) -> dict:
     log_paths = ensure_run_log_files(exec_id)
     state = {
         "stdout_chunks": [],
@@ -390,6 +408,7 @@ def _stream_process_output(proc: subprocess.Popen, exec_id: str) -> dict:
                 events_lock,
                 state,
                 state_lock,
+                on_stdout,
             ),
             daemon=True,
         ),
@@ -428,6 +447,8 @@ def run_logged_command(
     env: dict[str, str],
     exec_id: str,
     timeout: float | None = None,
+    *,
+    on_stdout: Callable[[str], None] | None = None,
 ) -> dict:
     try:
         proc = subprocess.Popen(
@@ -440,7 +461,7 @@ def run_logged_command(
             start_new_session=True,
         )
         set_execution_pid(exec_id, proc.pid)
-        stream_state = _stream_process_output(proc, exec_id)
+        stream_state = _stream_process_output(proc, exec_id, on_stdout)
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)

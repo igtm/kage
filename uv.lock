@@ -111,11 +111,12 @@ wheels = [
 
 [[package]]
 name = "kage-ai"
-version = "0.15.10"
+version = "0.15.18"
 source = { editable = "." }
 dependencies = [
     { name = "croniter" },
     { name = "fastapi" },
+    { name = "markdown-it-py" },
     { name = "pydantic" },
     { name = "rich" },
     { name = "textual" },
@@ -136,6 +137,7 @@ dev = [
 requires-dist = [
     { name = "croniter", specifier = ">=6.0.0" },
     { name = "fastapi", specifier = ">=0.131.0" },
+    { name = "markdown-it-py", specifier = ">=4.0.0" },
     { name = "pydantic", specifier = ">=2.12.5" },
     { name = "rich", specifier = ">=14.2.0" },
     { name = "textual", specifier = ">=3.5.0" },
