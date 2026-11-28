@@ -201,7 +201,8 @@ def test_callback_from_real_poll_feeds_ai_once(connector, monkeypatch):
         return io.BytesIO(b'{"ok":true,"result":{"message_id":22}}')
 
     def generate(prompt, **kwargs):
-        assert "telegram-ui" in kwargs["system_prompt"]
+        assert "[Telegram System Prompt]" in kwargs["system_prompt"]
+        assert "Use native Telegram rich UI by default" in kwargs["system_prompt"]
         input_texts.append(prompt)
         if len(input_texts) == 1:
             return {

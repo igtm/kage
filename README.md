@@ -330,7 +330,7 @@ Telegram replies include recent messages from the same chat and bound agent acro
 
 ### Telegram rich replies
 
-The Telegram system prompt gives the AI a `telegram-ui` JSON fence it can place between paragraphs. kage renders button rows, tables, quotes, and expandable details in the message. Buttons can open links, copy text, or send the visible label back as the next user input. A Mini App button opens an existing HTTPS web app inside a private Bot chat and becomes a link in other chats.
+The Telegram system prompt uses rich UI by default for substantive replies, such as a table for comparisons or buttons for choices. It places `telegram-ui` JSON fences between paragraphs. kage renders button rows, tables, quotes, and expandable details in the message. Buttons can open links, copy text, or send the visible label back as the next user input. A Mini App button opens an existing HTTPS web app inside a private Bot chat and becomes a link in other chats.
 
 If Telegram rejects the rich message format, kage preserves the order using text and a standard inline keyboard. Reply buttons can be used once by their intended recipient and expire after seven days.
 
