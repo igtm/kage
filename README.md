@@ -328,6 +328,8 @@ Realtime logs are written to `~/.kage/logs/connector-realtime-<name>.log` and ro
 
 Telegram replies include recent messages from the same chat and bound agent across polls. Use the connector’s `history_limit` to set the maximum number of previous messages.
 
+Telegram conversation history includes delivered asynchronous dispatch replies, scoped to the originating chat and topic.
+
 ### Telegram rich replies
 
 The Telegram system prompt uses rich UI by default for substantive replies, such as a table for comparisons or buttons for choices. It places `telegram-ui` JSON fences between paragraphs. kage renders button rows, tables, quotes, and expandable details in the message. Buttons can open links, copy text, or send the visible label back as the next user input. A Mini App button opens an existing HTTPS web app inside a private Bot chat and becomes a link in other chats.

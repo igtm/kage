@@ -1637,3 +1637,137 @@ def test_telegram_old_offset_expires(tmp_path, monkeypatch):
         )
         is None
     )
+
+
+def test_telegram_history_recovers_delivered_legacy_dispatch_only_in_source_scope(
+    tmp_path, monkeypatch
+):
+    from kage.runs import write_run_metadata
+
+    connector = TelegramConnector(
+        "telegram",
+        TelegramConnectorConfig(bot_token="token", chat_id="789", user_id="42"),
+    )
+    connector.history_file = tmp_path / "history.jsonl"
+    monkeypatch.setattr("kage.runs.KAGE_LOGS_DIR", tmp_path / "logs")
+    origin = {
+        "name": "telegram",
+        "type": "telegram",
+        "chat_id": "789",
+        "source_user_id": "42",
+        "source_message_id": "20",
+        "input_message": "Compare products",
+        "posted_reply_id": "21",
+        "posted_reply_text": "I started a run.",
+    }
+    write_run_metadata("parent", {"agent_name": "agent", "connector": origin})
+    connector._log_history("User", "Compare products", run_id="parent")
+    connector._log_history("Assistant", "I started a run.", run_id="parent")
+    connector._log_history("Assistant", "Product C | clamps", run_id="delivered")
+    connector._log_history("Assistant", "Never posted", run_id="failed")
+    connector._log_history("Assistant", "Foreign user", run_id="foreign")
+    write_run_metadata(
+        "foreign-parent",
+        {"agent_name": "agent", "connector": origin | {"source_user_id": "99"}},
+    )
+    for run_id, parent_id, delivered in (
+        ("delivered", "parent", "22"),
+        ("failed", "parent", None),
+        ("foreign", "foreign-parent", "23"),
+    ):
+        write_run_metadata(
+            run_id,
+            {
+                "agent_name": "agent",
+                "connector": {"name": "telegram", "type": "telegram"},
+                "dispatch": {"parent_run_id": parent_id},
+                "dispatch_delivery": {"posted_message_id": delivered, "errors": []},
+            },
+        )
+    target = {"message_id": 24, "text": "Does the third one rotate?"}
+    assert connector._build_recent_history("agent", target, [], 10) == (
+        "User: Compare products\nAssistant: I started a run.\nAssistant: Product C | clamps"
+    )
+    assert "Product C" not in connector._build_recent_history(
+        "agent", target | {"message_id": 22}, [], 10
+    )
+    assert connector._build_recent_history("elsewhere", target, [], 10) == ""
+    assert (
+        connector._build_recent_history(
+            "agent", target | {"message_thread_id": 4}, [], 10
+        )
+        == ""
+    )
+
+
+def test_telegram_dispatch_posts_and_records_history_in_the_original_topic(
+    tmp_path, monkeypatch
+):
+    from kage.connector_payload import ConnectorMessage
+    from kage.runs import load_run_metadata, write_run_metadata
+
+    connector = TelegramConnector(
+        "telegram", TelegramConnectorConfig(bot_token="token", chat_id="-789")
+    )
+    connector.history_file = tmp_path / "history.jsonl"
+    monkeypatch.setattr("kage.runs.KAGE_LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(connector, "_resolve_agent_name", lambda: "agent")
+    receipt = {"ok": True, "result": {"message_id": 50}}
+    requests = []
+
+    def post(method, payload, **options):
+        requests.append((method, payload))
+        return receipt
+
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    write_run_metadata(
+        "parent",
+        {
+            "agent_name": "agent",
+            "connector": {
+                "name": "telegram",
+                "type": "telegram",
+                "chat_id": "-789",
+                "message_thread_id": 3,
+                "source_user_id": "42",
+            },
+        },
+    )
+    write_run_metadata(
+        "child",
+        {
+            "agent_name": "agent",
+            "connector": {"name": "telegram", "type": "telegram"},
+            "dispatch": {"parent_run_id": "parent"},
+        },
+    )
+    connector.send_message(ConnectorMessage("The third product", run_id="child"))
+    assert requests == [
+        (
+            "sendMessage",
+            {"chat_id": "-789", "text": "The third product", "message_thread_id": 3},
+        )
+    ]
+    assert load_run_metadata("child")["telegram_dispatch_reply"] == {
+        "posted_message_id": "50",
+        "message_thread_id": 3,
+    }
+    assert (
+        connector._build_recent_history(
+            "agent", {"message_id": 51, "message_thread_id": 3}, [], 10
+        )
+        == "Assistant: The third product"
+    )
+    assert (
+        connector._build_recent_history(
+            "agent", {"message_id": 51, "message_thread_id": 4}, [], 10
+        )
+        == ""
+    )
+    connector.config.chat_id = "-987"
+    failed = connector.send_message(
+        ConnectorMessage("The third product", run_id="child")
+    )
+    assert failed.posted_message_id is None
+    assert failed.errors
+    assert len(requests) == 1
