@@ -95,6 +95,7 @@ class TelegramConnectorConfig(ConnectorConfig):
     bot_token: str = ""
     chat_id: str = ""
     user_id: Optional[str] = None
+    business_connection_id: str | None = None
     history_limit: int = 10
     max_age_seconds: int = 600
     system_prompt: Optional[str] = None

@@ -24,16 +24,23 @@ from ..connector_payload import (
 )
 from ..runs import load_run_metadata, write_run_metadata
 from .base import BaseConnector
+from .telegram_draft import DRAFT_INSTRUCTIONS, ReplyDraft, strip_preview_markers
 from .telegram_ui import (
     CALLBACK_PREFIX,
     TELEGRAM_SYSTEM_PROMPT,
     ButtonAction,
     ButtonActions,
     Buttons,
+    Checklist,
+    HtmlWidget,
     ImageLayout,
+    ImageReference,
+    Media,
     Part,
     ReplyTarget,
     button_rows,
+    checklist_html,
+    widget_html_fits,
     parse_ui,
     plain_text,
     rich_blocks,
@@ -42,6 +49,18 @@ from .telegram_ui import (
 LONG_POLL_TIMEOUT = 50
 OFFSET_MAX_AGE = 6 * 24 * 60 * 60
 MAX_IMAGE_BATCH_BYTES = 32 * 1024 * 1024
+MEDIA_EXTENSIONS = {
+    "video": {".mp4"},
+    "animation": {".gif", ".mp4"},
+    "audio": {".mp3", ".m4a"},
+    "voice_note": {".ogg", ".oga", ".opus", ".mp3", ".m4a"},
+}
+MEDIA_SEND_METHODS = {
+    "video": ("sendVideo", "video"),
+    "animation": ("sendAnimation", "animation"),
+    "audio": ("sendAudio", "audio"),
+    "voice_note": ("sendVoice", "voice"),
+}
 
 
 class TelegramConnector(BaseConnector):
@@ -528,6 +547,17 @@ class TelegramConnector(BaseConnector):
             },
             "agent_name": agent.name,
         }
+        target = ReplyTarget(
+            agent_name=agent.name,
+            user_id=str(from_user["id"]) if from_user.get("id") else None,
+            thread_id=target_msg.get("message_thread_id"),
+            is_private=target_msg.get("chat", {}).get("type") == "private",
+        )
+        draft = None
+        if target.is_private:
+            composed_system += f"\n\n{DRAFT_INSTRUCTIONS}"
+            draft = ReplyDraft(lambda payload: self._send_draft(payload, target))
+
         source_id = connector_meta["connector"]["source_message_id"]
         if callback_id := target_msg.get("callback_query_id"):
             connector_meta["connector"]["source_callback_id"] = callback_id
@@ -543,6 +573,8 @@ class TelegramConnector(BaseConnector):
             daemon=True,
         )
         typing_thread.start()
+        if draft is not None:
+            draft.start()
         try:
             reply_data = generate_logged_chat_reply(
                 prompt_with_history,
@@ -553,6 +585,7 @@ class TelegramConnector(BaseConnector):
                 metadata=connector_meta,
                 agent_name=agent.name,
                 run_id=self.inherit_parent_run_env(),
+                **({"on_stdout": draft.feed} if draft is not None else {}),
                 incoming_attachment_preparer=lambda artifact_dir: (
                     self._prepare_incoming_attachments(
                         artifact_dir,
@@ -563,6 +596,8 @@ class TelegramConnector(BaseConnector):
             )
         finally:
             stop_typing.set()
+            if draft is not None:
+                draft.close()
             typing_thread.join(timeout=2.0)
         completed_attempts = tuple(typing_results)
         connector_meta["connector"]["typing"] = {
@@ -576,7 +611,7 @@ class TelegramConnector(BaseConnector):
         elif reply_data.get("returncode") != 0 and not reply_text:
             err_text = reply_data.get("stderr") or "unknown error"
             reply_text = f"Error generating reply: {err_text}"
-        final_reply_text = clean_ai_reply(reply_text)
+        final_reply_text = strip_preview_markers(clean_ai_reply(reply_text))
         self._log_history(
             "User",
             self._build_history_entry(content, attachment_names),
@@ -592,12 +627,7 @@ class TelegramConnector(BaseConnector):
             delivery = self._post_reply(
                 message,
                 ui=ui,
-                target=ReplyTarget(
-                    agent_name=agent.name,
-                    user_id=str(from_user["id"]) if from_user.get("id") else None,
-                    thread_id=target_msg.get("message_thread_id"),
-                    is_private=target_msg.get("chat", {}).get("type") == "private",
-                ),
+                target=target,
             )
         else:
             delivery = self._post_reply(message)
@@ -820,7 +850,7 @@ class TelegramConnector(BaseConnector):
             exc.close()
             # These are definitive rejections. A timeout or server failure may
             # have happened after delivery, so avoid retrying as a new message.
-            return {"ok": False} if exc.code in (400, 404, 413) else None
+            return {"ok": False} if exc.code in (400, 403, 404, 413) else None
         except (OSError, HTTPException, ValueError):
             return None
         return data if isinstance(data, dict) else None
@@ -838,7 +868,7 @@ class TelegramConnector(BaseConnector):
         return (
             response is not None
             and response.get("ok") is False
-            and response.get("error_code") in (None, 400, 404, 413)
+            and response.get("error_code") in (None, 400, 403, 404, 413)
         )
 
     def _send_ui_message(
@@ -855,6 +885,12 @@ class TelegramConnector(BaseConnector):
         if files:
             return self._post_ui_files(method, payload, files)
         return self._post_ui_json(method, payload)
+
+    def _send_draft(self, body: dict, target: ReplyTarget) -> dict | None:
+        payload = {"chat_id": self.config.chat_id, **body}
+        if target.thread_id is not None:
+            payload["message_thread_id"] = target.thread_id
+        return self._post_ui_json("sendRichMessageDraft", payload, timeout=2.0)
 
     def _store_button_actions(
         self,
@@ -878,10 +914,16 @@ class TelegramConnector(BaseConnector):
         native = []
         actions = []
         files: dict[str, ConnectorAttachment] = {}
-        layouts = self._resolve_layout_images(parts, attachments)
+        layouts = self._resolve_media(parts, attachments)
         for index, part in enumerate(parts):
             if isinstance(part, ImageLayout):
                 self._append_layout_blocks(native, files, part, layouts[index])
+                continue
+            if isinstance(part, Media):
+                if layouts[index]:
+                    native.append(self._media_block(files, *layouts[index][0]))
+                else:
+                    native.extend(rich_blocks(plain_text(part)))
                 continue
             native.extend(rich_blocks(part))
             if isinstance(part, Buttons):
@@ -907,7 +949,7 @@ class TelegramConnector(BaseConnector):
                 files=files,
             )
             if message_id := self._ui_message_id(response):
-                self._record_uploaded_photos(message_id, list(files.values()), delivery)
+                self._record_uploads(message_id, list(files.values()), delivery)
                 self._store_button_actions(message_id, target, actions, delivery)
                 return set(files.values())
             if not self._ui_rejected(response):
@@ -921,7 +963,21 @@ class TelegramConnector(BaseConnector):
                     self._send_plain_text(part.caption, target, delivery)
                 elif not layouts[index]:
                     self._send_plain_text(plain_text(part), target, delivery)
-                self._send_attachment_items(layouts[index], target, delivery)
+                if all(item.kind == "photo" for _, item in layouts[index]):
+                    self._send_attachment_items(
+                        [
+                            (attachment, item.caption)
+                            for attachment, item in layouts[index]
+                        ],
+                        target,
+                        delivery,
+                    )
+                else:
+                    for attachment, item in layouts[index]:
+                        self._send_media_attachment(attachment, item, target, delivery)
+                continue
+            if isinstance(part, Media) and layouts[index]:
+                self._send_media_attachment(*layouts[index][0], target, delivery)
                 continue
             if isinstance(part, Buttons):
                 rows, callbacks = button_rows(
@@ -988,44 +1044,67 @@ class TelegramConnector(BaseConnector):
         )
         return self._read_ui_response(request, timeout=60)
 
-    def _resolve_layout_images(
+    def _resolve_media(
         self, parts: list[Part], attachments: list[ConnectorAttachment]
-    ) -> dict[int, list[tuple[ConnectorAttachment, str | None]]]:
+    ) -> dict[int, list[tuple[ConnectorAttachment, ImageReference | Media]]]:
         counts = Counter(attachment.name for attachment in attachments)
         available = {
             attachment.name: attachment
             for attachment in attachments
-            if counts[attachment.name] == 1 and self._should_send_as_photo(attachment)
+            if counts[attachment.name] == 1
         }
         selections = {}
         for index, part in enumerate(parts):
-            if isinstance(part, ImageLayout):
-                images = [
-                    (attachment, image.caption)
-                    for image in part.images
-                    if (attachment := available.pop(image.file, None)) is not None
-                ]
-                selections[index] = images
+            if isinstance(part, (ImageLayout, Media)):
+                selections[index] = []
+                for item in part.images if isinstance(part, ImageLayout) else [part]:
+                    attachment = available.get(item.file)
+                    extensions = MEDIA_EXTENSIONS.get(item.kind)
+                    if attachment is not None and (
+                        (
+                            item.kind == "photo"
+                            and self._should_send_as_photo(attachment)
+                        )
+                        or (
+                            item.kind != "photo"
+                            and (
+                                extensions is None
+                                or Path(attachment.name).suffix.lower() in extensions
+                            )
+                        )
+                    ):
+                        selections[index].append((available.pop(item.file), item))
         return selections
 
     @staticmethod
+    def _media_block(
+        files: dict[str, ConnectorAttachment],
+        attachment: ConnectorAttachment,
+        item: ImageReference | Media,
+    ) -> dict:
+        field = f"image_{len(files)}"
+        files[field] = attachment
+        block = {
+            "type": item.kind,
+            item.kind: {"type": item.kind, "media": f"attach://{field}"},
+        }
+        if item.caption:
+            block["caption"] = {"text": item.caption}
+        return block
+
     def _append_layout_blocks(
+        self,
         native: list[dict],
         files: dict[str, ConnectorAttachment],
         layout: ImageLayout,
-        images: list[tuple[ConnectorAttachment, str | None]],
+        images: list[tuple[ConnectorAttachment, ImageReference | Media]],
     ) -> None:
-        blocks = []
-        for attachment, caption in images:
-            field = f"image_{len(files)}"
-            files[field] = attachment
-            block = {
-                "type": "photo",
-                "photo": {"type": "photo", "media": f"attach://{field}"},
-            }
-            if caption:
-                block["caption"] = {"text": caption}
-            blocks.append(block)
+        blocks = [
+            self._media_block(files, attachment, item) for attachment, item in images
+        ]
+        if not blocks:
+            native.extend(rich_blocks(plain_text(layout)))
+            return
 
         if len(blocks) > 1:
             group = {"type": layout.type, "blocks": blocks}
@@ -1037,7 +1116,7 @@ class TelegramConnector(BaseConnector):
                 native.extend(rich_blocks(layout.caption))
             native.extend(blocks)
 
-    def _record_uploaded_photos(
+    def _record_uploads(
         self,
         message_id: str,
         attachments: list[ConnectorAttachment],
@@ -1078,7 +1157,7 @@ class TelegramConnector(BaseConnector):
                     for message in messages
                 )
             ):
-                self._record_uploaded_photos(
+                self._record_uploads(
                     str(messages[-1]["message_id"]), list(files.values()), delivery
                 )
                 return
@@ -1122,12 +1201,16 @@ class TelegramConnector(BaseConnector):
         caption: str | None,
         target: ReplyTarget | None,
         delivery: ConnectorDelivery,
+        *,
+        force_document: bool = False,
     ) -> None:
         options = {}
         if target is not None and target.thread_id is not None:
             options["thread_id"] = target.thread_id
         if caption:
             options["caption"] = caption
+        if force_document:
+            options["force_document"] = True
         message_id, error = self._send_attachment(attachment, **options)
         if message_id:
             delivery.posted_message_id = message_id
@@ -1137,6 +1220,114 @@ class TelegramConnector(BaseConnector):
             delivery.errors.append(
                 error or f"Failed to upload Telegram attachment: {attachment.name}"
             )
+
+    def _send_media_attachment(
+        self,
+        attachment: ConnectorAttachment,
+        item: ImageReference | Media,
+        target: ReplyTarget,
+        delivery: ConnectorDelivery,
+    ) -> None:
+        if item.kind in {"photo", "document"}:
+            self._send_one_attachment(
+                attachment,
+                item.caption,
+                target,
+                delivery,
+                force_document=item.kind == "document",
+            )
+            return
+        method, field = MEDIA_SEND_METHODS[item.kind]
+        body = {"caption": item.caption} if item.caption else {}
+        response = self._send_ui_message(
+            method, body, target, files={field: attachment}
+        )
+        if message_id := self._ui_message_id(response):
+            self._record_uploads(message_id, [attachment], delivery)
+        elif self._ui_rejected(response):
+            self._send_one_attachment(attachment, item.caption, target, delivery)
+        else:
+            delivery.skipped_attachments.append(attachment)
+            delivery.errors.append(
+                f"Could not confirm Telegram upload: {attachment.name}"
+            )
+
+    def _send_separate_ui(
+        self,
+        part: Checklist | HtmlWidget,
+        target: ReplyTarget,
+        delivery: ConnectorDelivery,
+    ) -> None:
+        response = {"ok": False}
+        # The Business API does not accept a message_thread_id.
+        if (
+            isinstance(part, Checklist)
+            and self.config.business_connection_id
+            and target.thread_id is None
+        ):
+            response = self._send_ui_message(
+                "sendChecklist",
+                {
+                    "business_connection_id": self.config.business_connection_id,
+                    "checklist": {
+                        "title": part.title,
+                        "tasks": [
+                            {"id": index, "text": item}
+                            for index, item in enumerate(part.items, 1)
+                        ],
+                        "others_can_mark_tasks_as_done": True,
+                    },
+                },
+                target,
+            )
+        if target.is_private and self._ui_rejected(response):
+            if isinstance(part, Checklist):
+                body = {
+                    "html": checklist_html(part),
+                    "caption": plain_text(part)[:1024],
+                }
+            else:
+                body = {
+                    "html": part.html,
+                    "caption": part.caption or part.fallback[:1024],
+                }
+                if part.height is not None:
+                    body["height"] = part.height
+            if widget_html_fits(body["html"]):
+                response = self._send_ui_message("sendWidget", body, target)
+        if message_id := self._ui_message_id(response):
+            delivery.posted_message_id = message_id
+        elif self._ui_rejected(response):
+            self._send_plain_text(plain_text(part), target, delivery)
+        else:
+            delivery.errors.append(
+                "Could not confirm Telegram widget or checklist delivery."
+            )
+
+    def _send_reply_parts(
+        self,
+        parts: list[Part],
+        target: ReplyTarget,
+        delivery: ConnectorDelivery,
+        attachments: list[ConnectorAttachment],
+    ) -> set[ConnectorAttachment]:
+        available = attachments
+        used = set()
+        pending = []
+        for part in parts:
+            if not isinstance(part, (HtmlWidget, Checklist)):
+                pending.append(part)
+                continue
+            if pending:
+                used.update(self._send_rich_ui(pending, target, delivery, available))
+                available = [
+                    attachment for attachment in available if attachment not in used
+                ]
+                pending.clear()
+            self._send_separate_ui(part, target, delivery)
+        if pending:
+            used.update(self._send_rich_ui(pending, target, delivery, available))
+        return used
 
     def _post_reply(
         self,
@@ -1150,6 +1341,12 @@ class TelegramConnector(BaseConnector):
         attachments = payload.attachments
         delivery = ConnectorDelivery()
         ui = ui if ui is not None else parse_ui(text)
+        if (
+            ui is None
+            and text
+            and rich_blocks(text) != [{"type": "paragraph", "text": text}]
+        ):
+            ui = [text]
 
         used: set[ConnectorAttachment] = set()
         if ui is not None:
@@ -1167,7 +1364,7 @@ class TelegramConnector(BaseConnector):
                 "\n\n".join(plain_text(part) for part in ui),
                 run_id=payload.run_id,
             )
-            used = self._send_rich_ui(ui, target, delivery, attachments)
+            used = self._send_reply_parts(ui, target, delivery, attachments)
         elif text:
             self._log_history("Assistant", text, run_id=payload.run_id)
             self._send_plain_text(text, target, delivery)
@@ -1231,8 +1428,9 @@ class TelegramConnector(BaseConnector):
         *,
         thread_id: int | None = None,
         caption: str | None = None,
+        force_document: bool = False,
     ) -> tuple[str | None, str | None]:
-        as_photo = self._should_send_as_photo(attachment)
+        as_photo = not force_document and self._should_send_as_photo(attachment)
         method = "sendPhoto" if as_photo else "sendDocument"
         field_name = "photo" if as_photo else "document"
         boundary = f"kage-{uuid4().hex}"

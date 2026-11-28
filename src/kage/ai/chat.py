@@ -414,6 +414,7 @@ def generate_logged_chat_reply(
     agent_name: str | None = None,
     run_id: str | None = None,
     existing_run_id: str | None = None,
+    on_stdout: Callable[[str | None], None] | None = None,
 ) -> dict:
     from ..db import set_execution_pid, start_execution, update_execution
     from ..executor import prepare_command_for_execution, run_logged_command
@@ -562,11 +563,16 @@ def generate_logged_chat_reply(
             return prepare_command_for_execution(inv["cmd"], inv["env"])
 
         def _run_cmd(cmd: list[str]) -> dict:
+            observer = {}
+            if on_stdout is not None:
+                on_stdout(None)
+                observer["on_stdout"] = on_stdout
             return run_logged_command(
                 cmd=cmd,
                 cwd=invocation["cwd"],
                 env=invocation["env"],
                 exec_id=exec_id,
+                **observer,
             )
 
         result = run_with_model_fallback(

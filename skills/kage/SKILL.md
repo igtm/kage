@@ -155,6 +155,9 @@ Use rich UI by default for substantive Telegram replies. Use a table for compari
 
 For multiple images, save each JPEG/PNG separately in `KAGE_ARTIFACT_DIR` so Telegram can group the outgoing photos into an album. Use a `collage` or `slideshow` widget with exact outgoing filenames to place photos in the reply body.
 
+Use plain Markdown for headings, emphasis, links, lists, dividers and language-tagged code. Use `map` (latitude, longitude, optional zoom/caption), `math` (expression), `anchor` (name, linked to with Markdown), or `media` (kind, outgoing filename, optional caption) between paragraphs. `media` kinds are `photo`, `video`, `animation`, `audio`, `voice_note`, and `document`. A gallery entry can specify `kind: "video"` for an outgoing MP4.
+Use `widget` (html, fallback, optional caption/height) for a self-contained HTML message in a private chat. Widgets have touch controls and run without network access. Use `checklist` (title and items) for a native Business checklist when `business_connection_id` is configured, or an on-device checklist widget in private chats. Direct private-chat replies can show a draft while the provider streams the user-facing answer.
+
 ### Proactive conversation follow-up
 
 Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector's bound agent infer recent interests and research changes worth sharing in the original chat. The existing `kage cron run` starts due research after six hours of user inactivity and stretches rechecks to 1, 3, 7, 14 and then 30 days. Follow-up stays off unless explicitly enabled with a TOML boolean.
