@@ -1542,7 +1542,8 @@ def test_telegram_realtime_replies_to_each_update_and_resumes_offset(
 
     def open_request(request, *, timeout):
         assert timeout == 60
-        assert "getUpdates?limit=1&timeout=50&offset=" in request.full_url
+        assert "getUpdates?limit=1&timeout=50&allowed_updates=" in request.full_url
+        assert "callback_query" in request.full_url
         offset = int(request.full_url.rsplit("=", 1)[1])
         offsets.append(offset)
         if offset == 102:

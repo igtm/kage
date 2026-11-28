@@ -328,6 +328,12 @@ Realtime logs are written to `~/.kage/logs/connector-realtime-<name>.log` and ro
 
 Telegram replies include recent messages from the same chat and bound agent across polls. Use the connector’s `history_limit` to set the maximum number of previous messages.
 
+### Telegram rich replies
+
+The Telegram system prompt gives the AI a `telegram-ui` JSON fence it can place between paragraphs. kage renders button rows, tables, quotes, and expandable details in the message. Buttons can open links, copy text, or send the visible label back as the next user input. A Mini App button opens an existing HTTPS web app inside a private Bot chat and becomes a link in other chats.
+
+If Telegram rejects the rich message format, kage preserves the order using text and a standard inline keyboard. Reply buttons can be used once by their intended recipient and expire after seven days.
+
 ### Proactive conversation follow-up
 
 kage can infer an interest from a recent conversation, finish the relevant research, and send useful developments back to the same chat. For example, if a vacuum cleaner you discussed drops into your price range, kage can compare it with a newer model before advising you.

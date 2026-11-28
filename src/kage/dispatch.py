@@ -361,6 +361,10 @@ def run_dispatch_worker(child_run_id: str) -> None:
             "COMPLETE if your final answer still describes pending, missing, "
             "running, or follow-up work."
         )
+        if connector_type == "telegram":
+            from .connectors.telegram_ui import TELEGRAM_UI_PROMPT
+
+            worker_system_prompt += f"\n\n[Telegram UI]\n{TELEGRAM_UI_PROMPT.strip()}"
         turn_prompt = prompt
         result: dict = {}
         stdout = ""
