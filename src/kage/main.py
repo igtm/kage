@@ -2556,7 +2556,7 @@ def doctor():
                 is_realtime = is_realtime.unwrap()
             follow_up_config = c_dict.get("follow_up")
             if follow_up_enabled(follow_up_config):
-                if is_poll or (is_realtime and c_type == "discord"):
+                if is_poll or (is_realtime and c_type in {"discord", "telegram"}):
                     ok(
                         f"connectors.{c_name}.follow_up",
                         "会話からの自発調査が有効です"
@@ -2583,20 +2583,22 @@ def doctor():
             if is_poll and is_realtime:
                 warn(
                     f"connectors.{c_name}",
-                    "poll and realtime are both enabled; use only one chat mode to avoid duplicate replies",
+                    "Telegram realtime takes precedence; set poll=false"
+                    if c_type == "telegram"
+                    else "poll and realtime are both enabled; use only one chat mode to avoid duplicate replies",
                 )
-            elif is_realtime and c_type == "discord":
+            if is_realtime and c_type in {"discord", "telegram"}:
                 from .connectors.realtime_manager import is_realtime_running
 
                 if is_realtime_running(c_name):
                     ok(
                         f"connectors.{c_name}",
-                        "Discord realtime mode configured and listener is running",
+                        f"{c_type.capitalize()} realtime mode configured and listener is running",
                     )
                 else:
                     warn(
                         f"connectors.{c_name}",
-                        "Discord realtime mode configured but listener is not running;"
+                        f"{c_type.capitalize()} realtime mode configured but listener is not running;"
                         " it will be started automatically by 'kage cron run'",
                     )
             elif is_realtime:
@@ -3017,14 +3019,16 @@ agent = "kage"            # bind to an [agents.<name>] table to isolate context
 ```toml
 [connectors.my_telegram]
 type = "telegram"
-poll = true   # ⚠️ Only enable in private/trusted chats (grants AI access to your PC)
+poll = false
+realtime = true   # long polling; use poll = true and realtime = false for cron polling
 bot_token = "YOUR_BOT_TOKEN"
 chat_id = "YOUR_CHAT_ID"
 system_prompt = "Optional additional instructions for this connector"
 agent = "kage"            # bind to an [agents.<name>] table to isolate context
 ```
 
-> **⚠️ Security**: `poll = true` allows anyone in the chat to interact with the AI, which has full access to your PC. Task notifications (via `notify_connectors`) work even with `poll = false`.
+> **Realtime**: `kage cron run` starts the listener automatically, or run `kage connector realtime start my_telegram`. Use a dedicated bot token for each realtime connector and disable any webhook for that bot before switching to long polling.
+> **⚠️ Security**: `poll = true` or `realtime = true` allows anyone in the chat to interact with the AI, which has full access to your PC. Task notifications (via `notify_connectors`) work even with both chat modes disabled.
 > **Typing indicator**: Telegram displays a typing indicator while generating a reply to a polled message.
 > **Conversation history**: Telegram replies use recent messages from the same chat and agent across polls. Set `history_limit` to control the number of previous messages.
 > **Follow-up**: Set `[connectors.my_telegram.follow_up]` with `enabled = true` to opt this chat into proactive research based on recent conversations. Existing `kage cron run` ticks only dispatch due checks.
@@ -3225,7 +3229,7 @@ def connector_poll():
 
 
 realtime_app = typer.Typer(
-    help="Manage long-lived realtime connector listeners (Discord only for now)"
+    help="Manage long-lived realtime connector listeners (Discord and Telegram)"
 )
 connector_app.add_typer(realtime_app, name="realtime")
 
@@ -3295,6 +3299,8 @@ def realtime_run(
             raise typer.Exit(1)
         if not connector.config.realtime:
             print(f"[kage] Connector '{name}' does not have realtime=true.")
+            raise typer.Exit(1)
+        if not _guard_realtime_for_agent([name]):
             raise typer.Exit(1)
         try:
             connector.realtime()

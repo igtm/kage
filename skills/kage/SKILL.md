@@ -16,7 +16,7 @@ description: Autonomous AI Project Agent & Cron Task Runner. Orchestrates repeti
 - **Time Windows**: `allowed_hours: "9-17"` or `denied_hours: "12"`.
 - **Task Suspension**: `suspended_until` pauses future starts without changing `active`.
 - **State Persistence**: `.kage/memory/{task}/{date}.json`.
-- **Connectors**: Integrate with Discord/Slack/Telegram for task notifications (always on) and optional bi-directional chat (`poll = true` for polling or `realtime = true` for Discord instant replies; realtime listeners are managed by `kage cron run`). Telegram shows a typing indicator while generating a reply.
+- **Connectors**: Integrate with Discord/Slack/Telegram for task notifications (always on) and optional bi-directional chat (`poll = true` for polling or `realtime = true` for immediate reception on Discord and Telegram; realtime listeners are managed by `kage cron run`). Telegram shows a typing indicator while generating a reply.
 - **Layered Config**: `.kage/config.local.toml` > `.kage/config.toml` > `~/.kage/config.toml` > defaults.
 
 ## CLI
@@ -123,13 +123,15 @@ Outside a dispatch worker, detached work that will finish after the parent run m
 type = "discord"
 # Choose ONE chat mode:
 poll = false          # Set to true to enable 1-minute polling
-# realtime = true     # Discord only: instant replies with typing indicator
+# realtime = true     # Discord Gateway: immediate reception and typing
 working_dir = "~/my-project"  # Optional: execution directory for this connector
 bot_token = "..."
 channel_id = "..."
 ```
 
-Start a Discord realtime listener with:
+Set `realtime = true` and `poll = false` for Telegram long polling. Use a dedicated bot token and leave the bot webhook disabled.
+
+Manage realtime listeners with:
 
 ```bash
 kage connector realtime start        # start once (detached)

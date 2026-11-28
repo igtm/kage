@@ -35,7 +35,7 @@ English | [日本語](./README_JA.md)
     - **Time Windows**: Restrict execution using `allowed_hours: "9-17"` or `denied_hours: "12"`.
 - **Markdown-First**: Define tasks using simple Markdown files with YAML front matter.
 - **Layered Configuration**: `.kage/config.local.toml` > `.kage/config.toml` > `~/.kage/config.toml` > defaults.
-- **Connectors**: Integrate with Discord/Slack/Telegram. Task notifications are always enabled; bi-directional chat uses `poll = true` (1-minute polling) or Discord `realtime = true` (instant WebSocket replies with typing indicator) (⚠️ grants channel members AI access to your PC).
+- **Connectors**: Integrate with Discord/Slack/Telegram. Task notifications are always enabled; bi-directional chat uses `poll = true` (1-minute polling) or `realtime = true` (immediate reception in Discord and Telegram) (⚠️ grants channel members AI access to your PC).
 - **Thinking Process Isolation**: AI workers automatically wrap reasoning in `<think>` tags. Notifications, summaries, and cleaned outputs hide them, while `kage logs` keeps the raw stream available for debugging.
 - **Web Dashboard**: Execution history, task management, and AI chat — all in one place.
 
@@ -308,7 +308,9 @@ Inside an agent run, the DB-anchored agent for `KAGE_RUN_ID` must match the conn
 For bi-directional chat, choose **one** mode per connector:
 
 - `poll = true` — fetch messages every minute via cron/launchd. Telegram shows a typing indicator while generating a reply.
-- `realtime = true` — Discord-only long-lived Gateway WebSocket listener with instant replies and a typing indicator.
+- `realtime = true` — Discord listens on Gateway WebSocket; Telegram waits for updates via long polling. Both can start a reply and show typing as soon as a message arrives.
+
+For Telegram realtime, set `poll = false` and use a bot token dedicated to that receiving connector. The bot must use a single update receiver and have its webhook disabled.
 
 If you already have `kage cron run` in your crontab, realtime listeners are managed automatically: set `realtime = true` and the listener starts within one minute; remove it and the listener stops on the next cron tick. You can also manage them manually:
 

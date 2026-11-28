@@ -34,7 +34,7 @@
     - **多重起動制御**: `allow`, `forbid` (重複スキップ), `replace` (古い方を終了)。
     - **時間枠制限**: `allowed_hours: "9-17"`, `denied_hours: "12"` のように実行時間を制限。
 - **Markdown 本位**: YAML front matter を持つシンプルな Markdown ファイルでタスクを定義。
-- **コネクター**: Discord/Slack/Telegram との連携。タスク通知は常に有効。双方向チャットは `poll = true`（1分間隔のポーリング）または Discord の `realtime = true`（WebSocket で即時返信＋入力中表示）で有効化（⚠️ チャンネルの参加者にPC上のAIへのアクセスを許可します）。
+- **コネクター**: Discord/Slack/Telegram との連携。タスク通知は常に有効。双方向チャットは `poll = true`（1分間隔のポーリング）または Discord・Telegram の `realtime = true`（即時受信＋入力中表示）で有効化（⚠️ チャンネルの参加者にPC上のAIへのアクセスを許可します）。
 - **思考プロセスの隔離**: AIエージェントの推論過程を `<think>` タグで隔離し、通知・summary・整形済み出力では除外します。`kage logs` では調査用に raw stream をそのまま確認できます。
 - **多層的な設定**: `.kage/config.local.toml` > `.kage/config.toml` > `~/.kage/config.toml` > デフォルト。
 - **Webダッシュボード**: 実行履歴、タスク管理、AIチャットを一箇所で提供。
@@ -308,7 +308,9 @@ agent run 内では、`KAGE_RUN_ID` からDBで権威的に解決した agent �
 双方向チャットを有効にする場合、各コネクターで **どちらか一方だけ** を選んでください。
 
 - `poll = true` — cron/launchd 経由で 1 分ごとにメッセージを取得します。Telegram では返信の生成中に「入力中…」と表示されます。
-- `realtime = true` — Discord のみ。Gateway WebSocket で即時受信し、入力中表示の上で即座に返信します。
+- `realtime = true` — Discord は Gateway WebSocket、Telegram はロングポーリングで新着を待ちます。受信後すぐに入力中表示を出し、返信の生成を始めます。
+
+Telegram のリアルタイム受信では `poll = false` にし、そのコネクター専用の Bot トークンを使います。Bot の受信処理は一つに絞り、Webhook が登録されていれば解除してください。
 
 すでに crontab に `kage cron run` が登録されている場合、リアルタイムリスナーは自動的に管理されます。`realtime = true` に設定してから最大 1 分で起動し、`realtime = true` を外すと次の cron 実行時に停止します。手動で管理する場合は以下のコマンドを使います。
 

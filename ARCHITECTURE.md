@@ -56,7 +56,7 @@ graph TD
 
 The Discord, Slack, and Telegram connectors in `kage` can send task notifications at any time. For bi-directional chat they default to **periodically fetching messages (polling)** via `poll = true`.
 
-Discord also supports a `realtime = true` mode that opens a long-lived Gateway WebSocket connection. In this mode the bot shows a typing indicator and replies as soon as a message arrives, instead of waiting for the next cron tick.
+Discord and Telegram support `realtime = true`. Discord listens on a Gateway WebSocket connection, and Telegram waits on long-poll requests. Their listeners start processing new messages as they arrive and report typing while generating a reply.
 
 ```mermaid
 sequenceDiagram
