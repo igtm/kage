@@ -242,7 +242,7 @@ class TelegramConnector(BaseConnector):
             if stop_event.wait(timeout=3.0):
                 break
 
-    def _recent_run_ids(self, limit: int) -> list[str]:
+    def _recent_history_runs(self, limit: int) -> dict[str, str]:
         # Read a bounded tail, since this log can grow indefinitely.
         tail_size = 256 * 1024
         try:
@@ -253,24 +253,72 @@ class TelegramConnector(BaseConnector):
                     handle.readline()
                 rows = handle.read(tail_size).splitlines()
         except OSError:
-            return []
+            return {}
 
-        run_ids: dict[str, None] = {}
+        replies: dict[str, str] = {}
         for line in reversed(rows):
             try:
                 row = json.loads(line)
             except (UnicodeError, ValueError):
                 continue
-            run_id = row.get("run_id") if isinstance(row, dict) else None
+            if not isinstance(row, dict):
+                continue
+            run_id = row.get("run_id")
+            if not self._valid_history_run_id(run_id):
+                continue
+            if run_id not in replies and len(replies) >= limit:
+                break
+            replies.setdefault(run_id, "")
+            content = row.get("content")
             if (
-                isinstance(run_id, str)
-                and run_id not in {"", ".", ".."}
-                and Path(run_id).name == run_id
+                row.get("role") == "Assistant"
+                and isinstance(content, str)
+                and not replies[run_id]
             ):
-                run_ids[run_id] = None
-                if len(run_ids) >= limit:
-                    break
-        return list(run_ids)
+                replies[run_id] = content
+        return replies
+
+    @staticmethod
+    def _valid_history_run_id(run_id: object) -> bool:
+        return (
+            isinstance(run_id, str)
+            and run_id not in {"", ".", ".."}
+            and Path(run_id).name == run_id
+        )
+
+    def _matches_history_origin(self, source: object) -> bool:
+        return (
+            isinstance(source, dict)
+            and source.get("name") == self.name
+            and source.get("type") == self.config.type
+            and str(source.get("chat_id")) == str(self.config.chat_id)
+            and (
+                not self.config.user_id
+                or str(source.get("source_user_id")) == str(self.config.user_id)
+            )
+        )
+
+    def _dispatch_history_origin(self, metadata: dict, agent_name: str) -> dict | None:
+        dispatch = metadata.get("dispatch")
+        connector = metadata.get("connector")
+        if (
+            not isinstance(dispatch, dict)
+            or not isinstance(connector, dict)
+            or connector.get("name") != self.name
+            or connector.get("type") != self.config.type
+            or metadata.get("agent_name") != agent_name
+        ):
+            return None
+        parent_id = dispatch.get("parent_run_id")
+        if not self._valid_history_run_id(parent_id):
+            return None
+        parent = load_run_metadata(parent_id)
+        source = parent.get("connector")
+        if parent.get("agent_name") == agent_name and self._matches_history_origin(
+            source
+        ):
+            return source
+        return None
 
     def _build_recent_history(
         self, agent_name: str, target: dict, messages: list[dict], limit: int
@@ -291,20 +339,43 @@ class TelegramConnector(BaseConnector):
 
         # Existing JSONL entries are reused only when their run proves the chat,
         # agent, and user match. The run also records which replies were delivered.
-        for run_id in self._recent_run_ids(limit * 3):
+        for run_id, assistant_reply in self._recent_history_runs(limit * 3).items():
             metadata = load_run_metadata(run_id)
-            source = metadata.get("connector")
-            if not isinstance(source, dict) or metadata.get("agent_name") != agent_name:
+            if "dispatch" in metadata:
+                source = self._dispatch_history_origin(metadata, agent_name)
+                if source is None:
+                    continue
+                reply = metadata.get("telegram_dispatch_reply")
+                if isinstance(reply, dict):
+                    if (
+                        reply.get("message_thread_id")
+                        == target_thread
+                        == source.get("message_thread_id")
+                    ):
+                        add(
+                            reply.get("posted_message_id"), "Assistant", assistant_reply
+                        )
+                else:
+                    # Older dispatch workers posted to the chat without a topic.
+                    delivery = metadata.get("dispatch_delivery")
+                    if (
+                        target_thread is None
+                        and source.get("message_thread_id") is None
+                        and isinstance(delivery, dict)
+                        and "Failed to send a Telegram message chunk."
+                        not in (delivery.get("errors") or [])
+                    ):
+                        add(
+                            delivery.get("posted_message_id"),
+                            "Assistant",
+                            assistant_reply,
+                        )
                 continue
+            source = metadata.get("connector")
             if (
-                source.get("name") != self.name
-                or source.get("type") != self.config.type
-                or str(source.get("chat_id")) != str(self.config.chat_id)
+                metadata.get("agent_name") != agent_name
+                or not self._matches_history_origin(source)
                 or source.get("message_thread_id") != target_thread
-                or (
-                    self.config.user_id
-                    and str(source.get("source_user_id")) != str(self.config.user_id)
-                )
             ):
                 continue
             user_text = self._build_history_entry(
@@ -665,14 +736,47 @@ class TelegramConnector(BaseConnector):
                 errors=["Telegram bot_token and chat_id are required."]
             )
         message = normalize_connector_message(payload)
+        target = None
+        if message.run_id:
+            metadata = load_run_metadata(message.run_id)
+            if "dispatch" in metadata:
+                agent_name = self._resolve_agent_name()
+                source = self._dispatch_history_origin(metadata, agent_name)
+                if source is None:
+                    return ConnectorDelivery(
+                        errors=[
+                            "Could not verify the originating Telegram chat for this dispatch."
+                        ]
+                    )
+                chat_id = str(self.config.chat_id)
+                target = ReplyTarget(
+                    agent_name=agent_name,
+                    user_id=source.get("source_user_id"),
+                    thread_id=source.get("message_thread_id"),
+                    is_private=chat_id.isdecimal() and int(chat_id) > 0,
+                )
         delivery = self._post_reply(
             ConnectorMessage(
                 text=clean_ai_reply(message.text),
                 attachments=list(message.attachments),
                 run_id=message.run_id,
-            )
+            ),
+            **({"target": target} if target is not None else {}),
         )
         self._write_delivery_metadata(message.run_id, delivery)
+        if target is not None:
+            posted_id = delivery.posted_message_id
+            if "Failed to send a Telegram message chunk." in delivery.errors:
+                posted_id = None
+            write_run_metadata(
+                message.run_id,
+                {
+                    "telegram_dispatch_reply": {
+                        "posted_message_id": posted_id,
+                        "message_thread_id": target.thread_id,
+                    }
+                },
+            )
         return delivery
 
     def realtime(self):

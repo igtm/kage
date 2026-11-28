@@ -3050,7 +3050,7 @@ agent = "kage"            # bind to an [agents.<name>] table to isolate context
 > **Realtime**: `kage cron run` starts the listener automatically, or run `kage connector realtime start my_telegram`. Use a dedicated bot token for each realtime connector and disable any webhook for that bot before switching to long polling.
 > **⚠️ Security**: `poll = true` or `realtime = true` allows anyone in the chat to interact with the AI, which has full access to your PC. Task notifications (via `notify_connectors`) work even with both chat modes disabled.
 > **Reply progress**: Telegram shows a typing indicator during generation. Private chats also show draft previews when the provider streams the reply.
-> **Conversation history**: Telegram replies use recent messages from the same chat and agent across polls. Set `history_limit` to control the number of previous messages.
+> **Conversation history**: Telegram replies use recent messages and delivered dispatch results from the same chat, topic and agent. Set `history_limit` to control the number of previous messages.
 > **Rich replies**: The Telegram system prompt uses `telegram-ui` blocks by default for substantive replies, such as tables for comparisons and buttons for choices. Mini App buttons open existing HTTPS web apps in private Bot chats. Reply buttons work in poll and realtime modes.
 > **Media and maps**: Image attachments are grouped into Telegram albums. Rich replies support maps, embedded files and photos or MP4 in a `collage` or `slideshow`.
 > **Widgets and checklists**: Private chats support self-contained HTML widgets. Set `business_connection_id` for native Business checklists. Private chats can otherwise use a checklist widget whose state stays on the device.
