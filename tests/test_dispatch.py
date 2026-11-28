@@ -194,8 +194,9 @@ def test_dispatch_worker_rejects_wrong_parent_bearer(
     assert "dispatch_error" not in load_run_metadata(child_run_id)
 
 
+@pytest.mark.parametrize("connector_type", ["discord", "telegram"])
 def test_dispatch_worker_executes_as_child_and_replies_to_source_connector(
-    isolated_dispatch_db, tmp_path, monkeypatch, mocker
+    isolated_dispatch_db, tmp_path, monkeypatch, mocker, connector_type
 ):
     parent_run_id = _source_run(tmp_path)
     child_run_id = start_execution(
@@ -213,7 +214,7 @@ def test_dispatch_worker_executes_as_child_and_replies_to_source_connector(
                 "name": "chapters",
                 "request": "do the long work",
             },
-            "connector": {"name": "discord_public", "type": "discord"},
+            "connector": {"name": "discord_public", "type": connector_type},
         },
     )
     monkeypatch.setenv("KAGE_RUN_ID", parent_run_id)
@@ -245,6 +246,9 @@ def test_dispatch_worker_executes_as_child_and_replies_to_source_connector(
     assert (
         "Do not return an interim progress report"
         in generate.call_args.kwargs["system_prompt"]
+    )
+    assert ("[Telegram UI]" in generate.call_args.kwargs["system_prompt"]) == (
+        connector_type == "telegram"
     )
     assert os.environ["KAGE_RUN_ID"] == child_run_id
     payload = connector.send_message.call_args.args[0]

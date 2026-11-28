@@ -1,6 +1,7 @@
 import hashlib
 import json
 import mimetypes
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 
 from ..ai.chat import clean_ai_reply, generate_logged_chat_reply
@@ -21,15 +23,22 @@ from ..connector_payload import (
 )
 from ..runs import load_run_metadata, write_run_metadata
 from .base import BaseConnector
+from .telegram_ui import (
+    CALLBACK_PREFIX,
+    TELEGRAM_UI_PROMPT,
+    ButtonAction,
+    ButtonActions,
+    Buttons,
+    Part,
+    ReplyTarget,
+    button_rows,
+    parse_ui,
+    plain_text,
+    rich_blocks,
+)
 
 LONG_POLL_TIMEOUT = 50
 OFFSET_MAX_AGE = 6 * 24 * 60 * 60
-
-DEFAULT_TELEGRAM_SYSTEM_PROMPT = """You are communicating with the user via Telegram.
-Please adhere to the following formatting rules:
-- Telegram does NOT support standard Markdown tables. If you need to present tabular data, you MUST use an ASCII table inside a code block (```).
-- Telegram's Markdown parsing is strict. Stick to basic formatting like bold (**text**), italics (*text*), and code blocks (```).
-- Do not use HTML tags."""
 
 
 class TelegramConnector(BaseConnector):
@@ -244,16 +253,18 @@ class TelegramConnector(BaseConnector):
         self, agent_name: str, target: dict, messages: list[dict], limit: int
     ) -> str:
         target_id = target.get("message_id")
-        if not isinstance(target_id, int):
+        if not isinstance(target_id, int) and not target.get("callback_query_id"):
             return ""
         target_thread = target.get("message_thread_id")
-        history: dict[int, str] = {}
+        history: dict[tuple[int, int], str] = {}
 
-        def add(message_id: object, role: str, content: str) -> None:
+        def add(message_id: object, role: str, content: str, *, order: int = 0) -> None:
             if isinstance(message_id, str) and message_id.isdecimal():
                 message_id = int(message_id)
-            if isinstance(message_id, int) and 0 < message_id < target_id and content:
-                history[message_id] = f"{role}: {content}"
+            if not isinstance(message_id, int) or message_id <= 0 or not content:
+                return
+            if target_id is None or message_id < target_id:
+                history[message_id, order] = f"{role}: {content}"
 
         # Existing JSONL entries are reused only when their run proves the chat,
         # agent, and user match. The run also records which replies were delivered.
@@ -273,14 +284,14 @@ class TelegramConnector(BaseConnector):
                 )
             ):
                 continue
-            add(
-                source.get("source_message_id"),
-                "User",
-                self._build_history_entry(
-                    source.get("input_message") or "",
-                    source.get("input_attachment_names") or [],
-                ),
+            user_text = self._build_history_entry(
+                source.get("input_message") or "",
+                source.get("input_attachment_names") or [],
             )
+            if source.get("source_callback_id"):
+                add(source.get("posted_reply_id"), "User (button)", user_text, order=-1)
+            else:
+                add(source.get("source_message_id"), "User", user_text)
             if "Failed to send a Telegram message chunk." not in (
                 source.get("attachment_errors") or []
             ):
@@ -354,6 +365,10 @@ class TelegramConnector(BaseConnector):
 
     def _fetch_updates(self, state: dict, *, limit: int, wait: int) -> list[dict]:
         url = f"{self.api_base}/getUpdates?limit={limit}&timeout={wait}"
+        allowed = quote(
+            json.dumps(["message", "callback_query"], separators=(",", ":"))
+        )
+        url += f"&allowed_updates={allowed}"
         if (offset := self._update_offset(state)) is not None:
             url += f"&offset={offset}"
         request = urllib.request.Request(url, headers={"User-Agent": "kage-connector"})
@@ -389,36 +404,17 @@ class TelegramConnector(BaseConnector):
         if not updates:
             return
         limit = max(1, min(100, self.config.history_limit))
-        last_update_id = state.get("last_update_id")
+        # Advance the same watermark for text and button callbacks.
+        state["last_update_id"] = str(updates[-1]["update_id"])
+        state["last_update_at"] = time.time()
+        self._save_state(state)
 
-        # Filter updates that are text messages in the target chat
-        chat_messages = []
-        newest_update_id = last_update_id
-
-        for update in updates:
-            update_id = update.get("update_id")
-            if update_id:
-                newest_update_id = str(update_id)
-
-            msg = update.get("message")
-            if not msg:
-                continue
-
-            # Only process messages from the configured chat
-            msg_chat_id = str(msg.get("chat", {}).get("id", ""))
-            if msg_chat_id != str(self.config.chat_id):
-                continue
-
-            chat_messages.append(msg)
-
-        # Always advance watermark
-        if newest_update_id:
-            state["last_update_id"] = newest_update_id
-            state["last_update_at"] = time.time()
-            self._save_state(state)
-
-        if not chat_messages:
-            return
+        chat_messages = [
+            msg
+            for update in updates
+            if isinstance(msg := update.get("message"), dict)
+            and str(msg.get("chat", {}).get("id")) == str(self.config.chat_id)
+        ]
 
         # Find the single newest user message to respond to
         target_msg = None
@@ -454,148 +450,178 @@ class TelegramConnector(BaseConnector):
             # Keep the NEWEST one
             target_msg = msg
 
-        # Process the single target message (if any)
-        if target_msg:
-            if self._bot_identity[0] is None:
-                self._bot_identity = self._get_bot_identity()
-            bot_user_id, bot_name = self._bot_identity
-            identity_context = ""
-            if bot_user_id:
-                identity_context = (
-                    f"[YOUR IDENTITY ON TELEGRAM]\n- Your Username: @{bot_name}\n"
-                    f"- Your User ID: {bot_user_id}\n- Do not greet yourself.\n\n"
-                )
-            content = self._get_message_text(target_msg)
-            attachment_names = self._get_attachment_names(target_msg)
-            # agent 解決 + system_prompt 合成
-            from ..agent import get_agent_for_connector, build_full_system_prompt
-            from ..config import get_global_config
+        for update in updates:
+            if isinstance(callback := update.get("callback_query"), dict):
+                selected = self._read_button_callback(callback)
+                if selected is not None:
+                    self._reply_to_message(selected, [], limit, execution_kind)
+            elif target_msg is not None and update.get("message") is target_msg:
+                self._reply_to_message(target_msg, chat_messages, limit, execution_kind)
 
-            config = get_global_config()
-            agent = get_agent_for_connector(config, self.name, self._config_dict())
-            history_context = self._build_recent_history(
-                agent.name, target_msg, chat_messages, limit
+    def _reply_to_message(
+        self,
+        target_msg: dict,
+        chat_messages: list[dict],
+        limit: int,
+        execution_kind: str,
+    ) -> None:
+        if self._bot_identity[0] is None:
+            self._bot_identity = self._get_bot_identity()
+        bot_user_id, bot_name = self._bot_identity
+        identity_context = ""
+        if bot_user_id:
+            identity_context = (
+                f"[YOUR IDENTITY ON TELEGRAM]\n- Your Username: @{bot_name}\n"
+                f"- Your User ID: {bot_user_id}\n- Do not greet yourself.\n\n"
             )
-            prompt_with_history = (
-                f"{identity_context}[Recent Chat History]\n{history_context}\n\n"
-                "[Current Instruction]\n"
-                f"{content or self._build_attachment_only_instruction()}"
-            )
-            composed_system = build_full_system_prompt(config, agent)
+        content = self._get_message_text(target_msg)
+        attachment_names = self._get_attachment_names(target_msg)
+        # agent 解決 + system_prompt 合成
+        from ..agent import get_agent_for_connector, build_full_system_prompt
+        from ..config import get_global_config
 
-            system_prompt = self.config.system_prompt
-            if not system_prompt:
-                system_prompt = DEFAULT_TELEGRAM_SYSTEM_PROMPT
+        config = get_global_config()
+        agent = get_agent_for_connector(config, self.name, self._config_dict())
+        history_context = self._build_recent_history(
+            agent.name, target_msg, chat_messages, limit
+        )
+        if target_msg.get("callback_query_id"):
+            context = target_msg["callback_context"]
+            current_input = (
+                f"[Button panel, for context]\n{context}\n\n"
+                f"[Current Instruction]\nThe user selected this button: {content}"
+            )
+        else:
+            current_input = f"[Current Instruction]\n{content or self._build_attachment_only_instruction()}"
+        prompt_with_history = f"{identity_context}[Recent Chat History]\n{history_context}\n\n{current_input}"
+        composed_system = build_full_system_prompt(config, agent)
+        if self.config.system_prompt:
+            composed_system += (
+                f"\n\n[Connector Instructions]\n{self.config.system_prompt}"
+            )
+        composed_system += f"\n\n[Telegram UI]\n{TELEGRAM_UI_PROMPT.strip()}"
 
-            if system_prompt:
-                composed_system = (
-                    f"{composed_system}\n\n[Connector Instructions]\n"
-                    f"{system_prompt.strip()}"
-                )
-            working_dir = self.config.working_dir or agent.default_working_dir
-            from_user = target_msg.get("from", {})
-            connector_meta = {
-                "connector": {
-                    "name": self.name,
-                    "type": self.config.type,
-                    "chat_id": str(self.config.chat_id),
-                    "conversation_id": str(self.config.chat_id),
-                    "message_thread_id": target_msg.get("message_thread_id"),
-                    "source_message_id": str(target_msg.get("message_id", "")),
-                    "source_user_id": str(from_user.get("id", "")),
-                    "source_user_name": (
-                        f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip()
-                        or from_user.get("username", "")
-                    ),
-                    "input_message": content,
-                    "input_attachment_names": attachment_names,
-                    "input_attachment_count": len(attachment_names),
-                    "history_snapshot": history_context,
-                },
-                "agent_name": agent.name,
-            }
-            source_id = connector_meta["connector"]["source_message_id"]
-            self._record_follow_up_message(
-                agent.name, source_id, target_msg.get("date"), content
+        working_dir = self.config.working_dir or agent.default_working_dir
+        from_user = target_msg.get("from", {})
+        connector_meta = {
+            "connector": {
+                "name": self.name,
+                "type": self.config.type,
+                "chat_id": str(self.config.chat_id),
+                "conversation_id": str(self.config.chat_id),
+                "message_thread_id": target_msg.get("message_thread_id"),
+                "source_message_id": str(target_msg.get("message_id", "")),
+                "source_user_id": str(from_user.get("id", "")),
+                "source_user_name": (
+                    f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip()
+                    or from_user.get("username", "")
+                ),
+                "input_message": content,
+                "input_attachment_names": attachment_names,
+                "input_attachment_count": len(attachment_names),
+                "history_snapshot": history_context,
+            },
+            "agent_name": agent.name,
+        }
+        source_id = connector_meta["connector"]["source_message_id"]
+        if callback_id := target_msg.get("callback_query_id"):
+            connector_meta["connector"]["source_callback_id"] = callback_id
+            source_id = f"callback:{callback_id}"
+        self._record_follow_up_message(
+            agent.name, source_id, target_msg.get("date"), content
+        )
+        stop_typing = threading.Event()
+        typing_results: list[bool] = []
+        typing_thread = threading.Thread(
+            target=self._keep_typing_alive,
+            args=(stop_typing, typing_results, target_msg.get("message_thread_id")),
+            daemon=True,
+        )
+        typing_thread.start()
+        try:
+            reply_data = generate_logged_chat_reply(
+                prompt_with_history,
+                system_prompt=composed_system,
+                working_dir=working_dir,
+                run_name=self._build_run_name(),
+                execution_kind=execution_kind,
+                metadata=connector_meta,
+                agent_name=agent.name,
+                run_id=self.inherit_parent_run_env(),
+                incoming_attachment_preparer=lambda artifact_dir: (
+                    self._prepare_incoming_attachments(
+                        artifact_dir,
+                        target_msg,
+                        has_text=bool(content),
+                    )
+                ),
             )
-            stop_typing = threading.Event()
-            typing_results: list[bool] = []
-            typing_thread = threading.Thread(
-                target=self._keep_typing_alive,
-                args=(stop_typing, typing_results, target_msg.get("message_thread_id")),
-                daemon=True,
-            )
-            typing_thread.start()
-            try:
-                reply_data = generate_logged_chat_reply(
-                    prompt_with_history,
-                    system_prompt=composed_system,
-                    working_dir=working_dir,
-                    run_name=self._build_run_name(),
-                    execution_kind=execution_kind,
-                    metadata=connector_meta,
-                    agent_name=agent.name,
-                    run_id=self.inherit_parent_run_env(),
-                    incoming_attachment_preparer=lambda artifact_dir: (
-                        self._prepare_incoming_attachments(
-                            artifact_dir,
-                            target_msg,
-                            has_text=bool(content),
-                        )
-                    ),
-                )
-            finally:
-                stop_typing.set()
-                typing_thread.join(timeout=2.0)
-            completed_attempts = tuple(typing_results)
-            connector_meta["connector"]["typing"] = {
-                "attempted": len(completed_attempts),
-                "accepted": sum(completed_attempts),
-            }
-            run_id = reply_data.get("run_id")
-            reply_text = reply_data.get("stdout", "")
-            if reply_data.get("skipped_execution"):
-                reply_text = reply_data.get("stderr", "")
-            elif reply_data.get("returncode") != 0 and not reply_text:
-                err_text = reply_data.get("stderr") or "unknown error"
-                reply_text = f"Error generating reply: {err_text}"
-            final_reply_text = clean_ai_reply(reply_text)
-            self._log_history(
-                "User",
-                self._build_history_entry(content, attachment_names),
-                run_id=run_id,
-            )
+        finally:
+            stop_typing.set()
+            typing_thread.join(timeout=2.0)
+        completed_attempts = tuple(typing_results)
+        connector_meta["connector"]["typing"] = {
+            "attempted": len(completed_attempts),
+            "accepted": sum(completed_attempts),
+        }
+        run_id = reply_data.get("run_id")
+        reply_text = reply_data.get("stdout", "")
+        if reply_data.get("skipped_execution"):
+            reply_text = reply_data.get("stderr", "")
+        elif reply_data.get("returncode") != 0 and not reply_text:
+            err_text = reply_data.get("stderr") or "unknown error"
+            reply_text = f"Error generating reply: {err_text}"
+        final_reply_text = clean_ai_reply(reply_text)
+        self._log_history(
+            "User",
+            self._build_history_entry(content, attachment_names),
+            run_id=run_id,
+        )
+        ui = parse_ui(final_reply_text)
+        message = ConnectorMessage(
+            text=final_reply_text,
+            attachments=list(reply_data.get("attachments", [])),
+            run_id=run_id,
+        )
+        if ui is not None or target_msg.get("message_thread_id") is not None:
             delivery = self._post_reply(
-                ConnectorMessage(
-                    text=final_reply_text,
-                    attachments=list(reply_data.get("attachments", [])),
-                    run_id=run_id,
-                )
+                message,
+                ui=ui,
+                target=ReplyTarget(
+                    agent_name=agent.name,
+                    user_id=str(from_user["id"]) if from_user.get("id") else None,
+                    thread_id=target_msg.get("message_thread_id"),
+                    is_private=target_msg.get("chat", {}).get("type") == "private",
+                ),
             )
-            if reply_data.get("returncode") == 0:
-                self._record_follow_up_reply(
-                    agent.name, source_id, final_reply_text, delivery
-                )
-            self._write_delivery_metadata(run_id, delivery)
-            if run_id:
-                write_run_metadata(
-                    run_id,
-                    {
-                        "agent_name": agent.name,
-                        "connector": {
-                            **connector_meta["connector"],
-                            "posted_reply_id": delivery.posted_message_id,
-                            "posted_reply_text": final_reply_text,
-                            "uploaded_attachment_names": [
-                                item.name for item in delivery.uploaded_attachments
-                            ],
-                            "skipped_attachment_names": [
-                                item.name for item in delivery.skipped_attachments
-                            ],
-                            "attachment_errors": list(delivery.errors),
-                        },
+        else:
+            delivery = self._post_reply(message)
+        if ui is not None:
+            final_reply_text = "\n\n".join(plain_text(part) for part in ui)
+        if reply_data.get("returncode") == 0:
+            self._record_follow_up_reply(
+                agent.name, source_id, final_reply_text, delivery
+            )
+        self._write_delivery_metadata(run_id, delivery)
+        if run_id:
+            write_run_metadata(
+                run_id,
+                {
+                    "agent_name": agent.name,
+                    "connector": {
+                        **connector_meta["connector"],
+                        "posted_reply_id": delivery.posted_message_id,
+                        "posted_reply_text": final_reply_text,
+                        "uploaded_attachment_names": [
+                            item.name for item in delivery.uploaded_attachments
+                        ],
+                        "skipped_attachment_names": [
+                            item.name for item in delivery.skipped_attachments
+                        ],
+                        "attachment_errors": list(delivery.errors),
                     },
-                )
+                },
+            )
 
     def send_message(self, payload):
         if not self.config.bot_token or not self.config.chat_id:
@@ -691,29 +717,255 @@ class TelegramConnector(BaseConnector):
                 pass
         return 0
 
-    def _post_reply(self, message: str | ConnectorMessage) -> ConnectorDelivery:
-        """Post a reply, splitting if needed. Returns delivery details."""
+    def _button_store(self) -> ButtonActions:
+        return ButtonActions(self.state_file.with_suffix(".buttons.sqlite3"))
+
+    def _button_scope(self, target: ReplyTarget) -> str:
+        attributes = [
+            self.name,
+            self.config.bot_token,
+            self.config.chat_id,
+            target.agent_name,
+            target.user_id,
+            target.thread_id,
+        ]
+        return hashlib.sha256(json.dumps(attributes).encode()).hexdigest()
+
+    def _read_button_callback(self, query: dict) -> dict | None:
+        token = query.get("data")
+        callback_id = query.get("id")
+        message = query.get("message")
+        if (
+            not isinstance(token, str)
+            or not token.startswith(CALLBACK_PREFIX)
+            or not isinstance(callback_id, str)
+            or not isinstance(message, dict)
+            or str(message.get("chat", {}).get("id")) != str(self.config.chat_id)
+        ):
+            return None
+
+        sender = query.get("from", {})
+        permitted = (
+            sender.get("id")
+            and not sender.get("is_bot")
+            and (
+                not self.config.user_id or str(sender["id"]) == str(self.config.user_id)
+            )
+        )
+        choice = None
+        if permitted and message.get("message_id"):
+            try:
+                choice = self._button_store().claim(
+                    token,
+                    self._button_scope(
+                        ReplyTarget(
+                            agent_name=self._resolve_agent_name(),
+                            user_id=str(sender["id"]),
+                            thread_id=message.get("message_thread_id"),
+                            is_private=message["chat"].get("type") == "private",
+                        )
+                    ),
+                    str(message["message_id"]),
+                )
+            except (sqlite3.Error, OSError):
+                print(f"[kage] Could not read a Telegram button for '{self.name}'.")
+        answer = {"callback_query_id": callback_id}
+        if choice is None:
+            answer["text"] = (
+                "このボタンは使用できません。"
+                if str(sender.get("language_code", "")).startswith("ja")
+                else "This button is no longer available."
+            )
+        self._post_ui_json("answerCallbackQuery", answer, timeout=3.0)
+        if choice is None:
+            return None
+        label, context = choice
+        return {
+            "callback_query_id": callback_id,
+            "callback_context": context,
+            "text": label,
+            "date": time.time(),
+            "from": sender,
+            "chat": message["chat"],
+            "message_thread_id": message.get("message_thread_id"),
+        }
+
+    def _post_ui_json(
+        self, method: str, payload: dict, *, timeout: float = 10
+    ) -> dict | None:
+        request = urllib.request.Request(
+            f"{self.api_base}/{method}",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "kage-connector",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            # These are definitive rejections. A timeout or server failure may
+            # have happened after delivery, so avoid retrying as a new message.
+            return {"ok": False} if exc.code in (400, 404) else None
+        except (OSError, HTTPException, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _ui_message_id(response: dict | None) -> str | None:
+        if response and response.get("ok") is True:
+            result = response.get("result")
+            if isinstance(result, dict) and result.get("message_id"):
+                return str(result["message_id"])
+        return None
+
+    @staticmethod
+    def _ui_rejected(response: dict | None) -> bool:
+        return (
+            response is not None
+            and response.get("ok") is False
+            and response.get("error_code") in (None, 400, 404)
+        )
+
+    def _send_ui_message(
+        self,
+        method: str,
+        body: dict,
+        target: ReplyTarget,
+    ) -> dict | None:
+        payload = {"chat_id": self.config.chat_id, **body}
+        if target.thread_id is not None:
+            payload["message_thread_id"] = target.thread_id
+        return self._post_ui_json(method, payload)
+
+    def _store_button_actions(
+        self,
+        message_id: str,
+        target: ReplyTarget,
+        actions: list[ButtonAction],
+        delivery: ConnectorDelivery,
+    ) -> None:
+        try:
+            self._button_store().store(self._button_scope(target), message_id, actions)
+        except (sqlite3.Error, OSError):
+            delivery.errors.append("Failed to save Telegram reply buttons.")
+
+    def _send_rich_ui(
+        self, parts: list[Part], target: ReplyTarget, delivery: ConnectorDelivery
+    ) -> None:
+        native = []
+        actions = []
+        for part in parts:
+            native.extend(rich_blocks(part))
+            if isinstance(part, Buttons):
+                rows, callbacks = button_rows(
+                    part,
+                    is_private=target.is_private,
+                    allow_replies=bool(target.user_id),
+                    styles=True,
+                )
+                native.extend({"type": "buttons", "buttons": row} for row in rows)
+                actions.extend(callbacks)
+
+        if (
+            len(native) <= 32
+            and len(json.dumps(native, ensure_ascii=False).encode()) <= 24000
+        ):
+            response = self._send_ui_message(
+                "sendRichMessage", {"rich_message": {"blocks": native}}, target
+            )
+            if message_id := self._ui_message_id(response):
+                delivery.posted_message_id = message_id
+                self._store_button_actions(message_id, target, actions, delivery)
+                return
+            if not self._ui_rejected(response):
+                delivery.errors.append("Failed to send a Telegram message chunk.")
+                return
+
+        for part in parts:
+            if isinstance(part, Buttons):
+                rows, callbacks = button_rows(
+                    part,
+                    is_private=target.is_private,
+                    allow_replies=bool(target.user_id),
+                    styles=False,
+                )
+                if rows:
+                    response = self._send_ui_message(
+                        "sendMessage",
+                        {"text": part.text, "reply_markup": {"inline_keyboard": rows}},
+                        target,
+                    )
+                    if message_id := self._ui_message_id(response):
+                        delivery.posted_message_id = message_id
+                        self._store_button_actions(
+                            message_id, target, callbacks, delivery
+                        )
+                        continue
+                    if not self._ui_rejected(response):
+                        delivery.errors.append(
+                            "Failed to send a Telegram message chunk."
+                        )
+                        continue
+            self._send_plain_text(plain_text(part), target, delivery)
+
+    def _send_plain_text(
+        self, text: str, target: ReplyTarget | None, delivery: ConnectorDelivery
+    ) -> None:
+        for chunk in self._split_message(text, max_len=4000) if text else []:
+            if target is not None and target.thread_id is not None:
+                response = self._send_ui_message("sendMessage", {"text": chunk}, target)
+                message_id = self._ui_message_id(response)
+            else:
+                message_id = self._send_text_chunk(chunk)
+            if message_id:
+                delivery.posted_message_id = message_id
+            else:
+                delivery.errors.append("Failed to send a Telegram message chunk.")
+
+    def _post_reply(
+        self,
+        message: str | ConnectorMessage,
+        *,
+        ui: list[Part] | None = None,
+        target: ReplyTarget | None = None,
+    ) -> ConnectorDelivery:
         payload = normalize_connector_message(message)
         text = payload.text
-        attachments = list(payload.attachments)
-        if not text and not attachments:
-            return ConnectorDelivery()
-
-        if text:
-            self._log_history("Assistant", text, run_id=payload.run_id)
-
+        attachments = payload.attachments
         delivery = ConnectorDelivery()
-        chunks = self._split_message(text, max_len=4000) if text else []
+        ui = ui if ui is not None else parse_ui(text)
 
-        for chunk in chunks:
-            msg_id = self._send_text_chunk(chunk)
-            if msg_id:
-                delivery.posted_message_id = msg_id
-                continue
-            delivery.errors.append("Failed to send a Telegram message chunk.")
+        if ui is not None:
+            if target is None:
+                chat_id = str(self.config.chat_id)
+                is_private = chat_id.isdecimal() and int(chat_id) > 0
+                target = ReplyTarget(
+                    agent_name=self._resolve_agent_name(),
+                    user_id=self.config.user_id or (chat_id if is_private else None),
+                    thread_id=None,
+                    is_private=is_private,
+                )
+            self._log_history(
+                "Assistant",
+                "\n\n".join(plain_text(part) for part in ui),
+                run_id=payload.run_id,
+            )
+            self._send_rich_ui(ui, target, delivery)
+        elif text:
+            self._log_history("Assistant", text, run_id=payload.run_id)
+            self._send_plain_text(text, target, delivery)
 
         for attachment in attachments:
-            msg_id, error = self._send_attachment(attachment)
+            if target is not None and target.thread_id is not None:
+                msg_id, error = self._send_attachment(
+                    attachment, thread_id=target.thread_id
+                )
+            else:
+                msg_id, error = self._send_attachment(attachment)
             if msg_id:
                 delivery.posted_message_id = msg_id
                 delivery.uploaded_attachments.append(attachment)
@@ -777,14 +1029,19 @@ class TelegramConnector(BaseConnector):
     def _send_attachment(
         self,
         attachment: ConnectorAttachment,
+        *,
+        thread_id: int | None = None,
     ) -> tuple[str | None, str | None]:
         as_photo = self._should_send_as_photo(attachment)
         method = "sendPhoto" if as_photo else "sendDocument"
         field_name = "photo" if as_photo else "document"
         boundary = f"kage-{uuid4().hex}"
+        fields = {"chat_id": str(self.config.chat_id)}
+        if thread_id is not None:
+            fields["message_thread_id"] = str(thread_id)
         try:
             data = self._build_multipart_body(
-                {"chat_id": str(self.config.chat_id)},
+                fields,
                 field_name,
                 attachment,
                 boundary,
