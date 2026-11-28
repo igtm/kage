@@ -668,3 +668,80 @@ def test_rich_drafts_publish_only_marked_answer_and_reuse_the_id(monkeypatch):
         strip_preview_markers("<telegram-preview>\n最終結果\n</telegram-preview>")
         == "最終結果"
     )
+
+
+def test_native_rich_reply_formats_markdown_in_prose_and_widget_caption(
+    connector, monkeypatch
+):
+    post = MagicMock(return_value={"ok": True, "result": {"message_id": 73}})
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    panel = _ui(
+        type="buttons", text="**次の操作**", rows=[[{"kind": "reply", "label": "続く"}]]
+    )
+    connector._post_reply("🐈 **重要**な `kage`\n" + panel)
+
+    blocks = post.call_args.args[1]["rich_message"]["blocks"]
+    assert blocks[0]["text"] == [
+        "🐈 ",
+        {"type": "bold", "text": "重要"},
+        "な ",
+        {"type": "code", "text": "kage"},
+    ]
+    assert blocks[1]["text"] == [{"type": "bold", "text": "次の操作"}]
+
+
+def test_rich_rejection_preserves_bold_and_code_in_message_entities(
+    connector, monkeypatch
+):
+    post = MagicMock(
+        side_effect=[{"ok": False}, {"ok": True, "result": {"message_id": 73}}]
+    )
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    result = connector._post_reply(
+        "🐈 **重要**な `kage`", target=ReplyTarget("agent", "123", 42, True)
+    )
+
+    assert result.posted_message_id == "73"
+    assert post.call_args.args == (
+        "sendMessage",
+        {
+            "chat_id": "123",
+            "message_thread_id": 42,
+            "text": "🐈 重要な kage",
+            "entities": [
+                {"type": "bold", "offset": 3, "length": 2},
+                {"type": "code", "offset": 7, "length": 4},
+            ],
+        },
+    )
+
+
+def test_when_telegram_rejects_entities_fallback_removes_markup(connector, monkeypatch):
+    post = MagicMock(return_value={"ok": False})
+    monkeypatch.setattr(connector, "_post_ui_json", post)
+    plain = MagicMock(return_value="73")
+    monkeypatch.setattr(connector, "_send_text_chunk", plain)
+
+    result = connector._post_reply("**見出し**と `code`")
+    assert result.errors == []
+    assert [call.args[0] for call in post.call_args_list] == [
+        "sendRichMessage",
+        "sendMessage",
+    ]
+    plain.assert_called_once_with("見出しと code")
+
+
+def test_long_formatted_text_keeps_emoji_and_rebases_entities():
+    from kage.connectors.telegram_markdown import formatted_messages
+
+    chunks = formatted_messages("A **" + "🐈" * 2200 + "**")
+    assert chunks == [
+        {
+            "text": "A " + "🐈" * 1999,
+            "entities": [{"type": "bold", "offset": 2, "length": 3998}],
+        },
+        {
+            "text": "🐈" * 201,
+            "entities": [{"type": "bold", "offset": 0, "length": 402}],
+        },
+    ]

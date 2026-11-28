@@ -24,7 +24,7 @@ from pydantic import (
 )
 from pydantic import model_validator
 
-from .telegram_markdown import markdown_blocks
+from .telegram_markdown import markdown_blocks, markdown_inline
 
 TELEGRAM_SYSTEM_PROMPT = """
 You are replying in Telegram. Use native Telegram rich UI by default. Include
@@ -340,16 +340,12 @@ def plain_text(part: Part) -> str:
     return f"{part.text}\n— {part.credit}" if part.credit else part.text
 
 
-def rich_paragraph(text: str) -> dict:
-    return {"type": "paragraph", "text": text}
-
-
 def rich_blocks(part: Part) -> list[dict]:
     """Convert all non-interactive parts and button captions to native blocks."""
     if isinstance(part, str):
         return markdown_blocks(part)
     if isinstance(part, Buttons):
-        return [rich_paragraph(part.text)]
+        return [{"type": "paragraph", "text": markdown_inline(part.text)}]
     if isinstance(part, (ImageLayout, Media, Checklist, HtmlWidget)):
         return []
     if isinstance(part, Map):
@@ -360,7 +356,7 @@ def rich_blocks(part: Part) -> list[dict]:
         if part.zoom is not None:
             block["zoom"] = part.zoom
         if part.caption:
-            block["caption"] = {"text": part.caption}
+            block["caption"] = {"text": markdown_inline(part.caption)}
         return [block]
     if isinstance(part, Math):
         return [{"type": "mathematical_expression", "expression": part.expression}]
@@ -374,7 +370,7 @@ def rich_blocks(part: Part) -> list[dict]:
                 "cells": [
                     [
                         {
-                            "text": header,
+                            "text": markdown_inline(header),
                             "is_header": True,
                             "align": "left",
                             "valign": "top",
@@ -383,7 +379,11 @@ def rich_blocks(part: Part) -> list[dict]:
                     ],
                     *[
                         [
-                            {"text": cell, "align": "left", "valign": "top"}
+                            {
+                                "text": markdown_inline(cell),
+                                "align": "left",
+                                "valign": "top",
+                            }
                             for cell in row
                         ]
                         for row in part.rows
@@ -395,11 +395,11 @@ def rich_blocks(part: Part) -> list[dict]:
         return [
             {
                 "type": "details",
-                "summary": part.summary,
-                "blocks": [rich_paragraph(part.text)],
+                "summary": markdown_inline(part.summary),
+                "blocks": markdown_blocks(part.text),
             }
         ]
-    block = {"type": "blockquote", "blocks": [rich_paragraph(part.text)]}
+    block = {"type": "blockquote", "blocks": markdown_blocks(part.text)}
     if part.credit:
         block["credit"] = part.credit
     return [block]

@@ -336,7 +336,7 @@ If Telegram rejects the rich message format, kage preserves the order using text
 
 Telegram groups consecutive JPEG/PNG attachments into native photo albums of up to 10 images. To place images between paragraphs, the AI can output a `collage` or `slideshow` block using the filenames of outgoing artifacts. If Telegram rejects an inline layout, the photos are sent as an album or individual images.
 
-Markdown headings, lists, emphasis, links and fenced code render as native rich blocks. Use `map` with verified coordinates, `math` for LaTeX, and `anchor` with a Markdown fragment link for in-message references. A `media` block places an outgoing photo, MP4, GIF, audio, voice note or document in the reply. Galleries may also contain MP4 video.
+Markdown headings, lists, emphasis, links and fenced code render as native rich blocks. If Telegram rejects a rich reply, ordinary messages still use Telegram formatting for emphasis, links and code. Use `map` with verified coordinates, `math` for LaTeX, and `anchor` with a Markdown fragment link for in-message references. A `media` block places an outgoing photo, MP4, GIF, audio, voice note or document in the reply. Galleries may also contain MP4 video.
 
 Private chats support self-contained, touch-operated HTML messages with a `widget` block, and preview the user-facing reply as the provider emits it. Use `checklist` for a checklist. Set `business_connection_id` on the Telegram connector for native Business checklists. Without a Business connection, a private chat gets a checklist widget whose checks are stored on that device. Other chats get a text list when the Business format is unavailable.
 

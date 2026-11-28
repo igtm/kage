@@ -155,7 +155,7 @@ Use rich UI by default for substantive Telegram replies. Use a table for compari
 
 For multiple images, save each JPEG/PNG separately in `KAGE_ARTIFACT_DIR` so Telegram can group the outgoing photos into an album. Use a `collage` or `slideshow` widget with exact outgoing filenames to place photos in the reply body.
 
-Use plain Markdown for headings, emphasis, links, lists, dividers and language-tagged code. Use `map` (latitude, longitude, optional zoom/caption), `math` (expression), `anchor` (name, linked to with Markdown), or `media` (kind, outgoing filename, optional caption) between paragraphs. `media` kinds are `photo`, `video`, `animation`, `audio`, `voice_note`, and `document`. A gallery entry can specify `kind: "video"` for an outgoing MP4.
+Use plain Markdown for headings, emphasis, links, lists, dividers and language-tagged code. Ordinary message fallbacks still use Telegram formatting for emphasis, links and code. Use `map` (latitude, longitude, optional zoom/caption), `math` (expression), `anchor` (name, linked to with Markdown), or `media` (kind, outgoing filename, optional caption) between paragraphs. `media` kinds are `photo`, `video`, `animation`, `audio`, `voice_note`, and `document`. A gallery entry can specify `kind: "video"` for an outgoing MP4.
 Use `widget` (html, fallback, optional caption/height) for a self-contained HTML message in a private chat. Widgets have touch controls and run without network access. Use `checklist` (title and items) for a native Business checklist when `business_connection_id` is configured, or an on-device checklist widget in private chats. Direct private-chat replies can show a draft while the provider streams the user-facing answer.
 
 ### Proactive conversation follow-up

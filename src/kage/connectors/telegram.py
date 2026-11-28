@@ -25,6 +25,7 @@ from ..connector_payload import (
 from ..runs import load_run_metadata, write_run_metadata
 from .base import BaseConnector
 from .telegram_draft import DRAFT_INSTRUCTIONS, ReplyDraft, strip_preview_markers
+from .telegram_markdown import formatted_messages, markdown_inline
 from .telegram_ui import (
     CALLBACK_PREFIX,
     TELEGRAM_SYSTEM_PROMPT,
@@ -987,11 +988,17 @@ class TelegramConnector(BaseConnector):
                     styles=False,
                 )
                 if rows:
-                    response = self._send_ui_message(
-                        "sendMessage",
-                        {"text": part.text, "reply_markup": {"inline_keyboard": rows}},
-                        target,
-                    )
+                    chunks = formatted_messages(part.text, inline=True)
+                    body = chunks[0] if chunks else {"text": part.text}
+                    body["reply_markup"] = {"inline_keyboard": rows}
+                    response = self._send_ui_message("sendMessage", body, target)
+                    if "entities" in body and self._ui_rejected(response):
+                        body = {
+                            key: value
+                            for key, value in body.items()
+                            if key != "entities"
+                        }
+                        response = self._send_ui_message("sendMessage", body, target)
                     if message_id := self._ui_message_id(response):
                         delivery.posted_message_id = message_id
                         self._store_button_actions(
@@ -1009,12 +1016,31 @@ class TelegramConnector(BaseConnector):
     def _send_plain_text(
         self, text: str, target: ReplyTarget | None, delivery: ConnectorDelivery
     ) -> None:
-        for chunk in self._split_message(text, max_len=4000) if text else []:
+        if not text:
+            return
+        chunks = formatted_messages(text) or [
+            {"text": chunk} for chunk in self._split_message(text)
+        ]
+        for chunk in chunks:
+            response = None
+            if "entities" in chunk:
+                response = self._send_ui_message("sendMessage", chunk, target)
+                if not self._ui_rejected(response):
+                    if message_id := self._ui_message_id(response):
+                        delivery.posted_message_id = message_id
+                    else:
+                        delivery.errors.append(
+                            "Failed to send a Telegram message chunk."
+                        )
+                    continue
+
             if target is not None and target.thread_id is not None:
-                response = self._send_ui_message("sendMessage", {"text": chunk}, target)
+                response = self._send_ui_message(
+                    "sendMessage", {"text": chunk["text"]}, target
+                )
                 message_id = self._ui_message_id(response)
             else:
-                message_id = self._send_text_chunk(chunk)
+                message_id = self._send_text_chunk(chunk["text"])
             if message_id:
                 delivery.posted_message_id = message_id
             else:
@@ -1089,7 +1115,7 @@ class TelegramConnector(BaseConnector):
             item.kind: {"type": item.kind, "media": f"attach://{field}"},
         }
         if item.caption:
-            block["caption"] = {"text": item.caption}
+            block["caption"] = {"text": markdown_inline(item.caption)}
         return block
 
     def _append_layout_blocks(
@@ -1109,7 +1135,7 @@ class TelegramConnector(BaseConnector):
         if len(blocks) > 1:
             group = {"type": layout.type, "blocks": blocks}
             if layout.caption:
-                group["caption"] = {"text": layout.caption}
+                group["caption"] = {"text": markdown_inline(layout.caption)}
             native.append(group)
         else:
             if layout.caption:
