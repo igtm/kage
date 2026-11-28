@@ -145,6 +145,11 @@ Realtime logs are written to `~/.kage/logs/connector-realtime-<name>.log` and ro
 
 > **⚠️ Security Warning**: Setting `poll = true` or `realtime = true` allows anyone in the channel to interact with the AI, which has **full access to your PC's file system and tools**. Only enable one chat mode, and only in private/trusted channels.
 
+### Proactive conversation follow-up
+
+Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector's bound agent infer recent interests and research changes worth sharing in the original chat. The existing `kage cron run` starts due research after six hours of user inactivity and stretches rechecks to 1, 3, 7, 14 and then 30 days. Follow-up stays off unless explicitly enabled with a TOML boolean.
+
+
 ## Agents & Multi-tenant Isolation
 
 An **Agent** is the top-level concept in kage. Each agent owns its projects, connectors, memory, and a system prompt, so conversations and state never cross between agents. The built-in agent `kage` always exists; connectors and projects with no explicit `agent` fall back to it.

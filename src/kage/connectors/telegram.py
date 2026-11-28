@@ -355,6 +355,10 @@ class TelegramConnector(BaseConnector):
                 },
                 "agent_name": agent.name,
             }
+            source_id = connector_meta["connector"]["source_message_id"]
+            self._record_follow_up_message(
+                agent.name, source_id, target_msg.get("date"), content
+            )
             stop_typing = threading.Event()
             typing_thread = threading.Thread(
                 target=self._keep_typing_alive, args=(stop_typing,), daemon=True
@@ -400,6 +404,10 @@ class TelegramConnector(BaseConnector):
                     run_id=run_id,
                 )
             )
+            if reply_data.get("returncode") == 0:
+                self._record_follow_up_reply(
+                    agent.name, source_id, final_reply_text, delivery
+                )
             self._write_delivery_metadata(run_id, delivery)
             if run_id:
                 write_run_metadata(

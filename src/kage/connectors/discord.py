@@ -221,6 +221,10 @@ class DiscordConnector(BaseConnector):
             },
             "agent_name": agent.name,
         }
+        source_id = connector_meta["connector"]["source_message_id"]
+        self._record_follow_up_message(
+            agent.name, source_id, target_msg.get("timestamp"), content
+        )
         # working_dir: connector > agent.default_working_dir > None(cwd)
         working_dir = self.config.working_dir or agent.default_working_dir
         reply_data = generate_logged_chat_reply(
@@ -261,6 +265,10 @@ class DiscordConnector(BaseConnector):
                 run_id=run_id,
             )
         )
+        if reply_data.get("returncode") == 0:
+            self._record_follow_up_reply(
+                agent.name, source_id, final_reply_text, delivery
+            )
         self._write_delivery_metadata(run_id, delivery)
         if run_id:
             write_run_metadata(

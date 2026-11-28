@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 import json
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 import urllib.request
 
@@ -10,7 +11,7 @@ from ..agent import (
     get_agent_for_connector,
 )
 from ..artifacts import write_incoming_attachment_bytes
-from ..config import get_global_config
+from ..config import follow_up_enabled, get_global_config
 from ..connector_payload import (
     ConnectorAttachment,
     ConnectorDelivery,
@@ -106,6 +107,37 @@ class BaseConnector(ABC):
             entry["run_id"] = run_id
         with self.history_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _record_follow_up_message(
+        self,
+        agent_name: str,
+        source_id: str,
+        posted_at: str | int | float | None,
+        content: str,
+    ) -> None:
+        if not follow_up_enabled(getattr(self.config, "follow_up", None)):
+            return
+        from ..follow_up import record_user_message
+
+        try:
+            timestamp = float(posted_at)
+        except (TypeError, ValueError):
+            try:
+                timestamp = datetime.fromisoformat(str(posted_at)).timestamp()
+            except ValueError:
+                timestamp = time.time()
+        record_user_message(self, agent_name, source_id, timestamp, content)
+
+    def _record_follow_up_reply(
+        self, agent_name: str, source_id: str, content: str, delivery: ConnectorDelivery
+    ) -> None:
+        if not delivery.posted_message_id or not follow_up_enabled(
+            getattr(self.config, "follow_up", None)
+        ):
+            return
+        from ..follow_up import record_reply
+
+        record_reply(self, agent_name, source_id, content)
 
     def _build_run_name(self) -> str:
         return f"connector:{self.name}"
