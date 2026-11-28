@@ -56,7 +56,7 @@ graph TD
 
 `kage` の Discord/Slack/Telegram コネクターはタスク通知を随時送信できます。双方向チャットはデフォルトで `poll = true` による**定期的なメッセージ取得（ポーリング）**で動作します。
 
-Discord には `realtime = true` モードもあり、長寿命の Gateway WebSocket 接続を維持します。このモードでは bot が入力中表示を出し、メッセージ到着と同時に返信を返します。
+Discord と Telegram では `realtime = true` が使えます。Discord は Gateway WebSocket 接続を維持し、Telegram はロングポーリングで待機します。各リスナーは新着を受信したら返信の生成を始め、その間は入力中ステータスを送ります。
 
 ```mermaid
 sequenceDiagram

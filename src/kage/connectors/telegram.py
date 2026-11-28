@@ -1,9 +1,13 @@
+import hashlib
 import json
 import mimetypes
 import threading
+import time
+from contextlib import contextmanager
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,6 +22,9 @@ from ..connector_payload import (
 from ..runs import load_run_metadata, write_run_metadata
 from .base import BaseConnector
 
+LONG_POLL_TIMEOUT = 50
+OFFSET_MAX_AGE = 6 * 24 * 60 * 60
+
 DEFAULT_TELEGRAM_SYSTEM_PROMPT = """You are communicating with the user via Telegram.
 Please adhere to the following formatting rules:
 - Telegram does NOT support standard Markdown tables. If you need to present tabular data, you MUST use an ASCII table inside a code block (```).
@@ -29,6 +36,7 @@ class TelegramConnector(BaseConnector):
     def __init__(self, name: str, config):
         super().__init__(name, config)
         self.api_base = f"https://api.telegram.org/bot{self.config.bot_token}"
+        self._bot_identity: tuple[str | None, str | None] = (None, None)
 
     @staticmethod
     def _get_message_text(message: dict) -> str:
@@ -157,7 +165,7 @@ class TelegramConnector(BaseConnector):
         url = f"{self.api_base}/getMe"
         req = urllib.request.Request(url, headers={"User-Agent": "kage-connector"})
         try:
-            with urllib.request.urlopen(req) as response:
+            with urllib.request.urlopen(req, timeout=5.0) as response:
                 data = json.loads(response.read().decode())
                 if data.get("ok"):
                     result = data["result"]
@@ -166,8 +174,10 @@ class TelegramConnector(BaseConnector):
             pass
         return None, None
 
-    def _trigger_typing(self) -> None:
+    def _trigger_typing(self, message_thread_id: int | None = None) -> bool:
         payload = {"chat_id": self.config.chat_id, "action": "typing"}
+        if message_thread_id is not None:
+            payload["message_thread_id"] = message_thread_id
         request = urllib.request.Request(
             f"{self.api_base}/sendChatAction",
             data=json.dumps(payload).encode(),
@@ -178,17 +188,26 @@ class TelegramConnector(BaseConnector):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=2.0):
-                pass
-        except OSError:
-            # A failed typing indicator should never prevent a reply.
-            return
+            with urllib.request.urlopen(request, timeout=2.0) as response:
+                data = json.loads(response.read())
+        except (OSError, HTTPException, ValueError):
+            return False
+        return (
+            isinstance(data, dict)
+            and data.get("ok") is True
+            and data.get("result") is True
+        )
 
-    def _keep_typing_alive(self, stop_event: threading.Event) -> None:
-        # Telegram clears the indicator after at most five seconds.
+    def _keep_typing_alive(
+        self,
+        stop_event: threading.Event,
+        results: list[bool],
+        message_thread_id: int | None,
+    ) -> None:
+        # Leave time for the next request before the current status expires.
         while not stop_event.is_set():
-            self._trigger_typing()
-            if stop_event.wait(timeout=4.0):
+            results.append(self._trigger_typing(message_thread_id))
+            if stop_event.wait(timeout=3.0):
                 break
 
     def _recent_run_ids(self, limit: int) -> list[str]:
@@ -302,40 +321,75 @@ class TelegramConnector(BaseConnector):
                 break
         return "\n".join(reversed(recent))
 
+    @contextmanager
+    def _receive_lock(self):
+        import fcntl
+
+        # Telegram has one update queue per bot. Protect it across manual runs,
+        # cron ticks, and realtime/poll mode changes.
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        bot_key = hashlib.sha256(self.config.bot_token.encode()).hexdigest()
+        path = self.state_file.parent / f"telegram-receive-{bot_key}.lock"
+        with path.open("a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+
+    def _update_offset(self, state: dict) -> int | None:
+        last_id = state.get("last_update_id")
+        if not last_id:
+            return None
+        last_at = state.get("last_update_at")
+        if last_at is None:
+            # The previous state format stored only the update ID.
+            last_at = self.state_file.stat().st_mtime
+        # After a week without updates Telegram can restart the ID sequence
+        # at a random value. Drop the old offset before that can happen.
+        if time.time() - last_at >= OFFSET_MAX_AGE:
+            return None
+        return int(last_id) + 1
+
+    def _fetch_updates(self, state: dict, *, limit: int, wait: int) -> list[dict]:
+        url = f"{self.api_base}/getUpdates?limit={limit}&timeout={wait}"
+        if (offset := self._update_offset(state)) is not None:
+            url += f"&offset={offset}"
+        request = urllib.request.Request(url, headers={"User-Agent": "kage-connector"})
+        with urllib.request.urlopen(request, timeout=wait + 10) as response:
+            data = json.loads(response.read())
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise ValueError("Unexpected Telegram getUpdates response")
+        updates = data.get("result")
+        if not isinstance(updates, list) or any(
+            not isinstance(update, dict) or not isinstance(update.get("update_id"), int)
+            for update in updates
+        ):
+            raise ValueError("Invalid Telegram update list")
+        return updates
+
     def poll_and_reply(self):
-        if not self.config.bot_token or not self.config.chat_id:
+        if self.config.realtime or not self.config.bot_token or not self.config.chat_id:
             return
+        with self._receive_lock() as acquired:
+            if not acquired:
+                return
+            state = self._load_state()
+            limit = max(1, min(100, self.config.history_limit))
+            try:
+                updates = self._fetch_updates(state, limit=limit, wait=0)
+            except (OSError, HTTPException, ValueError):
+                return
+            self._reply_to_updates(updates, state, execution_kind="connector_poll")
 
-        state = self._load_state()
-        last_update_id = state.get("last_update_id")
-
-        # Telegram getUpdates: fetch new updates since last_update_id
-        limit = max(1, min(100, self.config.history_limit))
-        url = f"{self.api_base}/getUpdates?limit={limit}&timeout=0"
-        if last_update_id:
-            url += f"&offset={int(last_update_id) + 1}"
-
-        req = urllib.request.Request(url, headers={"User-Agent": "kage-connector"})
-
-        try:
-            with urllib.request.urlopen(req) as response:
-                data = json.loads(response.read().decode())
-                if not data.get("ok"):
-                    return
-                updates = data.get("result", [])
-        except urllib.error.URLError:
-            return
-        except Exception:
-            return
-
+    def _reply_to_updates(
+        self, updates: list[dict], state: dict, *, execution_kind: str
+    ) -> None:
         if not updates:
             return
-
-        # Fetch our own identity
-        bot_user_id, bot_name = self._get_bot_identity()
-        identity_context = ""
-        if bot_user_id:
-            identity_context = f"[YOUR IDENTITY ON TELEGRAM]\n- Your Username: @{bot_name}\n- Your User ID: {bot_user_id}\n- Do not greet yourself.\n\n"
+        limit = max(1, min(100, self.config.history_limit))
+        last_update_id = state.get("last_update_id")
 
         # Filter updates that are text messages in the target chat
         chat_messages = []
@@ -358,8 +412,9 @@ class TelegramConnector(BaseConnector):
             chat_messages.append(msg)
 
         # Always advance watermark
-        if newest_update_id and newest_update_id != last_update_id:
+        if newest_update_id:
             state["last_update_id"] = newest_update_id
+            state["last_update_at"] = time.time()
             self._save_state(state)
 
         if not chat_messages:
@@ -401,11 +456,20 @@ class TelegramConnector(BaseConnector):
 
         # Process the single target message (if any)
         if target_msg:
+            if self._bot_identity[0] is None:
+                self._bot_identity = self._get_bot_identity()
+            bot_user_id, bot_name = self._bot_identity
+            identity_context = ""
+            if bot_user_id:
+                identity_context = (
+                    f"[YOUR IDENTITY ON TELEGRAM]\n- Your Username: @{bot_name}\n"
+                    f"- Your User ID: {bot_user_id}\n- Do not greet yourself.\n\n"
+                )
             content = self._get_message_text(target_msg)
             attachment_names = self._get_attachment_names(target_msg)
             # agent 解決 + system_prompt 合成
-            from ..config import get_global_config
             from ..agent import get_agent_for_connector, build_full_system_prompt
+            from ..config import get_global_config
 
             config = get_global_config()
             agent = get_agent_for_connector(config, self.name, self._config_dict())
@@ -455,8 +519,11 @@ class TelegramConnector(BaseConnector):
                 agent.name, source_id, target_msg.get("date"), content
             )
             stop_typing = threading.Event()
+            typing_results: list[bool] = []
             typing_thread = threading.Thread(
-                target=self._keep_typing_alive, args=(stop_typing,), daemon=True
+                target=self._keep_typing_alive,
+                args=(stop_typing, typing_results, target_msg.get("message_thread_id")),
+                daemon=True,
             )
             typing_thread.start()
             try:
@@ -465,6 +532,7 @@ class TelegramConnector(BaseConnector):
                     system_prompt=composed_system,
                     working_dir=working_dir,
                     run_name=self._build_run_name(),
+                    execution_kind=execution_kind,
                     metadata=connector_meta,
                     agent_name=agent.name,
                     run_id=self.inherit_parent_run_env(),
@@ -479,6 +547,11 @@ class TelegramConnector(BaseConnector):
             finally:
                 stop_typing.set()
                 typing_thread.join(timeout=2.0)
+            completed_attempts = tuple(typing_results)
+            connector_meta["connector"]["typing"] = {
+                "attempted": len(completed_attempts),
+                "accepted": sum(completed_attempts),
+            }
             run_id = reply_data.get("run_id")
             reply_text = reply_data.get("stdout", "")
             if reply_data.get("skipped_execution"):
@@ -541,9 +614,82 @@ class TelegramConnector(BaseConnector):
         return delivery
 
     def realtime(self):
-        print(
-            f"[kage] Telegram realtime mode is not implemented yet (connector: {self.name})."
+        if not self.config.bot_token or not self.config.chat_id:
+            print(
+                f"[kage] Telegram listener '{self.name}' needs bot_token and chat_id."
+            )
+            return
+        if self._has_other_receiver():
+            print(
+                f"[kage] Telegram listener '{self.name}' requires a dedicated bot token."
+            )
+            return
+        with self._receive_lock() as acquired:
+            if not acquired:
+                # A final short poll can still be finishing during a mode switch.
+                print(
+                    f"[kage] Another receiver is active for Telegram listener '{self.name}'."
+                )
+                return
+            print(f"[kage] Starting Telegram long polling for '{self.name}'.")
+            self._run_long_poll()
+
+    def _has_other_receiver(self) -> bool:
+        from ..config import get_global_config
+
+        return any(
+            name != self.name
+            and settings.get("type") == "telegram"
+            and settings.get("bot_token") == self.config.bot_token
+            and (settings.get("poll") or settings.get("realtime"))
+            for name, settings in get_global_config().connectors.items()
         )
+
+    def _run_long_poll(self) -> None:
+        delay = 2
+        while True:
+            state = self._load_state()
+            started = time.monotonic()
+            try:
+                # One update at a time preserves messages that arrived while
+                # the previous reply was being generated.
+                updates = self._fetch_updates(state, limit=1, wait=LONG_POLL_TIMEOUT)
+            except (OSError, HTTPException, ValueError) as exc:
+                retry_after = 0
+                if isinstance(exc, urllib.error.HTTPError):
+                    retry_after = self._retry_after(exc)
+                    problem = f"HTTP {exc.code}"
+                    if exc.code == 409:
+                        problem += ". Check for a webhook or another bot receiver"
+                else:
+                    problem = type(exc).__name__
+                print(
+                    f"[kage] Telegram getUpdates failed for '{self.name}' ({problem})."
+                )
+                time.sleep(max(delay, retry_after))
+                delay = min(delay * 2, 60)
+                continue
+
+            delay = 2
+            self._reply_to_updates(updates, state, execution_kind="connector_realtime")
+            if not updates:
+                # Avoid a tight loop if a proxy returns empty results immediately.
+                remaining = 1 - (time.monotonic() - started)
+                if remaining > 0:
+                    time.sleep(remaining)
+
+    @staticmethod
+    def _retry_after(error: urllib.error.HTTPError) -> int:
+        with error:
+            if error.code != 429:
+                return 0
+            try:
+                value = json.load(error).get("parameters", {}).get("retry_after")
+                if type(value) is int and value > 0:
+                    return value
+            except (AttributeError, OSError, ValueError):
+                pass
+        return 0
 
     def _post_reply(self, message: str | ConnectorMessage) -> ConnectorDelivery:
         """Post a reply, splitting if needed. Returns delivery details."""

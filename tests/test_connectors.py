@@ -385,7 +385,10 @@ def test_telegram_connector_poll_and_reply(
             typing_started.set()
             if typing_fails:
                 raise urllib.error.URLError("typing unavailable")
-            return MagicMock()
+            response = MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value = b'{"ok":true,"result":true}'
+            return response
         return {
             "getUpdates": mock_updates_response,
             "getMe": mock_me_response,
@@ -425,7 +428,9 @@ def test_telegram_connector_poll_and_reply(
     assert all(entry["run_id"] == "run-telegram-1" for entry in history)
     mock_write_delivery.assert_called_once()
     mock_write_metadata.assert_called_once()
-    assert mock_write_metadata.call_args.args[1]["connector"]["posted_reply_id"] == "2"
+    metadata = mock_write_metadata.call_args.args[1]["connector"]
+    assert metadata["posted_reply_id"] == "2"
+    assert metadata["typing"] == {"attempted": 1, "accepted": int(not typing_fails)}
     assert [
         call.args[0].full_url.rsplit("/", 1)[-1].split("?")[0]
         for call in mock_urlopen.call_args_list
@@ -483,12 +488,16 @@ def test_telegram_connector_poll_and_reply_attachment_only(
         {"ok": True, "result": {"message_id": 2}}
     ).encode("utf-8")
 
+    mock_typing_response = MagicMock()
+    mock_typing_response.__enter__.return_value = mock_typing_response
+    mock_typing_response.read.return_value = b'{"ok":true,"result":true}'
+
     def open_telegram(request, **kwargs):
         endpoint = request.full_url.rsplit("/", 1)[-1].split("?")[0]
         return {
             "getUpdates": mock_updates_response,
             "getMe": mock_me_response,
-            "sendChatAction": MagicMock(),
+            "sendChatAction": mock_typing_response,
             "sendMessage": mock_send_response,
         }[endpoint]
 
@@ -568,13 +577,17 @@ def test_telegram_refreshes_typing_until_stopped():
     stop_typing.is_set.return_value = False
     stop_typing.wait.side_effect = [False, True]
 
-    with patch.object(connector, "_trigger_typing") as trigger_typing:
-        connector._keep_typing_alive(stop_typing)
+    results = []
+    with patch.object(
+        connector, "_trigger_typing", side_effect=[False, True]
+    ) as trigger_typing:
+        connector._keep_typing_alive(stop_typing, results, 4)
 
-    assert trigger_typing.call_count == 2
+    assert results == [False, True]
+    assert [call.args for call in trigger_typing.call_args_list] == [(4,), (4,)]
     assert [call.kwargs for call in stop_typing.wait.call_args_list] == [
-        {"timeout": 4.0},
-        {"timeout": 4.0},
+        {"timeout": 3.0},
+        {"timeout": 3.0},
     ]
 
 
@@ -1398,12 +1411,13 @@ def test_telegram_poll_uses_prior_turn_on_next_poll(tmp_path, monkeypatch):
     connector.history_file = tmp_path / "telegram_history.jsonl"
     monkeypatch.setattr("kage.runs.KAGE_LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(connector, "_get_bot_identity", lambda: ("999", "bot"))
-    monkeypatch.setattr(connector, "_trigger_typing", lambda: None)
+    monkeypatch.setattr(connector, "_trigger_typing", lambda _thread_id: True)
     replies = iter(("The model is Cedar.", "Confirmed."))
     next_update = iter(((100, 1, "What is the model?"), (101, 3, "Repeat the name.")))
     prompts = []
 
-    def open_request(request):
+    def open_request(request, *, timeout):
+        assert timeout == 10
         update_id, message_id, text = next(next_update)
         if message_id == 3:
             assert request.full_url.endswith("&offset=101")
@@ -1494,4 +1508,131 @@ def test_telegram_history_is_scoped_and_limited(tmp_path, monkeypatch):
     )
     assert connector._build_recent_history("example", target, batch, 2) == (
         "Assistant: matching reply\nUser: earlier in batch"
+    )
+
+
+def test_telegram_realtime_replies_to_each_update_and_resumes_offset(
+    tmp_path, monkeypatch
+):
+    from io import BytesIO
+
+    connector = TelegramConnector(
+        "my_telegram",
+        TelegramConnectorConfig(
+            realtime=True, poll=True, bot_token="token", chat_id="789"
+        ),
+    )
+    connector.state_file = tmp_path / "telegram_state.json"
+    connector.history_file = tmp_path / "telegram_history.jsonl"
+    # The one-shot poller must stand down even if both flags are set.
+    with patch("kage.connectors.telegram.urllib.request.urlopen") as urlopen:
+        connector.poll_and_reply()
+    urlopen.assert_not_called()
+
+    connector.state_file.write_text('{"last_update_id":"99"}')
+    monkeypatch.setattr("kage.runs.KAGE_LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(connector, "_trigger_typing", lambda _thread: True)
+    monkeypatch.setattr(connector, "_has_other_receiver", lambda: False)
+    identity = MagicMock(return_value=("999", "bot"))
+    monkeypatch.setattr(connector, "_get_bot_identity", identity)
+    sent_ids = iter(("2", "4"))
+    monkeypatch.setattr(connector, "_send_text_chunk", lambda _: next(sent_ids))
+    offsets = []
+    generations = []
+
+    def open_request(request, *, timeout):
+        assert timeout == 60
+        assert "getUpdates?limit=1&timeout=50&offset=" in request.full_url
+        offset = int(request.full_url.rsplit("=", 1)[1])
+        offsets.append(offset)
+        if offset == 102:
+            raise KeyboardInterrupt
+        update = {
+            "update_id": offset,
+            "message": {
+                "message_id": 1 if offset == 100 else 3,
+                "date": int(time.time()),
+                "chat": {"id": 789},
+                "from": {"id": 42},
+                "text": f"message {offset}",
+            },
+        }
+        return BytesIO(json.dumps({"ok": True, "result": [update]}).encode())
+
+    def generate_reply(prompt, **kwargs):
+        assert kwargs["execution_kind"] == "connector_realtime"
+        generations.append(prompt)
+        n = len(generations)
+        return {"stdout": f"reply {n}", "returncode": 0, "run_id": f"run-{n}"}
+
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", open_request)
+    monkeypatch.setattr(
+        "kage.connectors.telegram.generate_logged_chat_reply", generate_reply
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        connector.realtime()
+
+    assert offsets == [100, 101, 102]
+    assert len(generations) == 2
+    assert "User: message 100\nAssistant: reply 1" in generations[1]
+    assert json.loads(connector.state_file.read_text())["last_update_id"] == "101"
+    identity.assert_called_once()
+
+
+def test_telegram_receivers_for_same_bot_share_lock(tmp_path):
+    config = TelegramConnectorConfig(poll=True, bot_token="token", chat_id="789")
+    first = TelegramConnector("first", config)
+    second = TelegramConnector("second", config)
+    first.state_file = tmp_path / "first.json"
+    second.state_file = tmp_path / "second.json"
+
+    with first._receive_lock() as acquired:
+        assert acquired
+        with patch.object(second, "_fetch_updates") as fetch:
+            second.poll_and_reply()
+        fetch.assert_not_called()
+
+    with second._receive_lock() as acquired:
+        assert acquired
+
+
+def test_telegram_realtime_retries_and_honors_retry_after(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    connector = TelegramConnector(
+        "my_telegram",
+        TelegramConnectorConfig(realtime=True, bot_token="token", chat_id="789"),
+    )
+    connector.state_file = tmp_path / "state.json"
+    retry_response = BytesIO(b'{"parameters":{"retry_after":17}}')
+    rate_limit = urllib.error.HTTPError(
+        "https://example.com", 429, "rate limited", {}, retry_response
+    )
+    fetch = MagicMock(side_effect=[rate_limit, TimeoutError(), KeyboardInterrupt])
+    monkeypatch.setattr(connector, "_fetch_updates", fetch)
+    sleep = MagicMock()
+    monkeypatch.setattr("kage.connectors.telegram.time.sleep", sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        connector._run_long_poll()
+
+    assert [call.args[0] for call in sleep.call_args_list] == [17, 4]
+    assert retry_response.closed
+
+
+def test_telegram_old_offset_expires(tmp_path, monkeypatch):
+    connector = TelegramConnector(
+        "my_telegram", TelegramConnectorConfig(bot_token="token", chat_id="789")
+    )
+    connector.state_file = tmp_path / "state.json"
+    connector.state_file.write_text('{"last_update_id":"800"}')
+    now = connector.state_file.stat().st_mtime
+    monkeypatch.setattr("kage.connectors.telegram.time.time", lambda: now)
+    assert connector._update_offset(connector._load_state()) == 801
+    assert (
+        connector._update_offset(
+            {"last_update_id": "800", "last_update_at": now - 6 * 24 * 60 * 60}
+        )
+        is None
     )
