@@ -33,10 +33,11 @@ As this project's AI coding tool, you must follow the additional conventions bel
 ## PR と release label
 - PR を作るときは、完了報告の前に必ず release label の要否を判定し、その結果を PR に反映します。判定を省略してはいけません。
 - プロダクトの挙動や配布パッケージに影響する変更で PR を作るときは、PR 作成時点で必ず release label を 1 つだけ付けます。label を付ける前に PR 作成タスクを完了扱いにしてはいけません。
+- ユーザーからリリース種別の指定がなければ、リリース対象の変更は新機能を含めて原則 `release:patch` にします。互換性を壊す変更は `release:major` とし、リリース対象外の変更は label なしにします。
 - 付ける label は次の 3 つのどれか 1 つです。
   - `release:major`: 破壊的変更、既存ユーザーの移行が必要な変更、互換性を壊す CLI/設定変更
-  - `release:minor`: 新機能、ユーザー向けコマンド追加、既存互換を保った機能拡張
-  - `release:patch`: バグ修正、小さな UX 改善、互換性を壊さない既存機能の修正
+  - `release:minor`: ユーザーが minor を指定した、既存互換を保った新機能、コマンド追加、機能拡張
+  - `release:patch`: バグ修正、UX 改善、リリース種別の指定がない互換性を保った新機能や機能拡張
 - `release:major` / `release:minor` / `release:patch` を複数同時に付けてはいけません。
 - 今回のような GitHub Actions 整備、CI/開発環境の調整、rulesync 整備、内部リファクタ、プロダクト挙動に影響しない docs 更新は release label なしで PR を作成します。
 - release label が必要なのにリポジトリに存在しない場合は、PR を閉じる前にその label を作成してから付けます。
