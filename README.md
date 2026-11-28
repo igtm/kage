@@ -324,6 +324,19 @@ Realtime logs are written to `~/.kage/logs/connector-realtime-<name>.log` and ro
 
 > **⚠️ Security Warning**: `poll = true` or `realtime = true` allows anyone in the channel to interact with the AI, which has **full access to your PC's file system and tools**. Only enable one chat mode, and only in private/trusted channels.
 
+### Proactive conversation follow-up
+
+kage can infer an interest from a recent conversation, finish the relevant research, and send useful developments back to the same chat. For example, if a vacuum cleaner you discussed drops into your price range, kage can compare it with a newer model before advising you.
+
+Follow-up is off by default. Add the following table to an existing connector to enable it for that connector's bound agent:
+
+```toml
+[connectors.my_telegram.follow_up]
+enabled = true
+```
+
+Follow-up uses conversations received after opt-in. The existing `kage cron run` dispatches due research after six hours of user inactivity. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Each connector can send at most one proactive message per twenty-four hours. Research appears in `kage runs`.
+
 ## Agents & Multi-tenant Isolation
 
 An **Agent** is a top-level concept that owns projects, connectors, memory, and a system prompt. The built-in agent `kage` always exists and cannot be removed; connectors and projects with no explicit agent fall back to it. Define your own agents to give connectors distinct personas and to prevent context from leaking between them — for example a private Discord channel can be bound to agent `private` while a public channel is bound to `public`, and conversations never cross over.

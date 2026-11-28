@@ -1,0 +1,290 @@
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from kage import follow_up
+from kage.config import AgentConfig, GlobalConfig, follow_up_enabled
+from kage.connector_payload import ConnectorDelivery
+from kage.connectors.runner import _build_connector
+
+
+@pytest.fixture
+def setup_follow_up(tmp_path, monkeypatch):
+    monkeypatch.delenv("KAGE_RUN_ID", raising=False)
+    monkeypatch.delenv("KAGE_AGENT_NAME", raising=False)
+    now = [1_800_000_000.0]
+    config = GlobalConfig(
+        agents={"researcher": AgentConfig(name="researcher")},
+        connectors={
+            "my_telegram": {
+                "type": "telegram",
+                "agent": "researcher",
+                "poll": True,
+                "bot_token": "fixture",
+                "chat_id": "123",
+                "follow_up": {"enabled": True},
+            },
+            "my_discord": {
+                "type": "discord",
+                "agent": "researcher",
+                "channel_id": "456",
+            },
+        },
+    )
+    connector = _build_connector("my_telegram", config.connectors["my_telegram"])
+    monkeypatch.setattr(follow_up, "KAGE_DB_PATH", tmp_path / "kage.db")
+    monkeypatch.setattr(follow_up.time, "time", lambda: now[0])
+    monkeypatch.setattr(follow_up, "get_global_config", lambda: config)
+    monkeypatch.setattr(follow_up, "build_full_system_prompt", lambda *_: "")
+    generate = MagicMock()
+    monkeypatch.setattr(follow_up, "generate_logged_chat_reply", generate)
+    send = MagicMock(return_value=ConnectorDelivery(posted_message_id="4"))
+    monkeypatch.setattr(type(connector), "send_message", send)
+    return now, config, connector, generate, send
+
+
+def research_result(topics, notice=None):
+    return {
+        "returncode": 0,
+        "stdout": json.dumps({"topics": topics, "notice": notice}),
+    }
+
+
+def read_state(connector, agent="researcher"):
+    conn = follow_up._connect()
+    try:
+        return follow_up._load(conn, follow_up._scope(connector, agent))[1]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "value", [None, {}, {"enabled": False}, {"enabled": "true"}, {"enabled": 1}]
+)
+def test_requires_explicit_toml_true(value):
+    assert not follow_up_enabled(value)
+
+
+def test_uses_user_post_as_anchor_and_sends_only_significant_changes(setup_follow_up):
+    now, config, connector, generate, send = setup_follow_up
+    disabled = _build_connector("my_discord", config.connectors["my_discord"])
+    disabled._record_follow_up_message(
+        "researcher", "d1", now[0], "different conversation"
+    )
+
+    connector._record_follow_up_message(
+        "researcher", "t1", now[0], "掃除機 A は4万円だと高い"
+    )
+    now[0] += 60
+    connector._record_follow_up_reply(
+        "researcher",
+        "t1",
+        "A の軽さが希望に合う",
+        ConnectorDelivery(posted_message_id="t2"),
+    )
+    now[0] += follow_up.INITIAL_DELAY - 61
+    follow_up.tick()
+    generate.assert_not_called()
+    assert read_state(disabled) is None
+
+    observation = {"key": "vacuum", "context": "掃除機 A、現在4万円"}
+    generate.return_value = research_result([observation | {"source_id": "t1"}])
+    now[0] += 1
+    follow_up.tick()
+    send.assert_not_called()
+    generate.assert_called_once()
+    prompt = json.loads(generate.call_args.args[0])
+    assert prompt["conversation"][0]["reply"] == "A の軽さが希望に合う"
+    assert generate.call_args.kwargs["execution_kind"] == "follow_up"
+    assert generate.call_args.kwargs["agent_name"] == "researcher"
+
+    notice = {
+        "topic_key": "vacuum",
+        "change_key": "A PRICE 32000",
+        "message": "A が3.2万円に値下がりしました。軽さで選ぶならAです。",
+        "source_url": "https://example.com/vacuum",
+    }
+    generate.return_value = research_result([observation], notice)
+    now[0] += follow_up.DAY
+    follow_up.tick()
+    assert send.call_args.args[0].text == f"{notice['message']}\n{notice['source_url']}"
+    assert read_state(connector).topics["vacuum"].next_at == now[0] + 3 * follow_up.DAY
+
+    now[0] += 3 * follow_up.DAY
+    follow_up.tick()
+    send.assert_called_once()
+
+
+def test_backoff_repeats_monthly_and_only_matching_topics_reset(setup_follow_up):
+    now, _, connector, generate, _ = setup_follow_up
+    connector._record_follow_up_message(
+        "researcher", "t1", now[0], "掃除機と椅子を検討"
+    )
+    observations = [
+        {"key": "vacuum", "context": "軽い掃除機"},
+        {"key": "chair", "context": "腰に合う椅子"},
+    ]
+    now[0] += follow_up.INITIAL_DELAY
+    generate.return_value = research_result(
+        [observation | {"source_id": "t1"} for observation in observations]
+    )
+    follow_up.tick()
+    generate.return_value = research_result(observations)
+    for days in (1, 3, 7, 14, 30, 30):
+        state = read_state(connector)
+        assert state.topics["vacuum"].next_at == now[0] + days * follow_up.DAY
+        now[0] += days * follow_up.DAY
+        follow_up.tick()
+
+    chair_due = read_state(connector).topics["chair"].next_at
+    connector._record_follow_up_message(
+        "researcher", "t2", now[0], "掃除機の予算を上げた"
+    )
+    now[0] += follow_up.INITIAL_DELAY
+    generate.return_value = research_result([observations[0] | {"source_id": "t2"}])
+    follow_up.tick()
+    state = read_state(connector)
+    assert state.topics["chair"].next_at == chair_due
+    assert state.topics["vacuum"].next_at == now[0] + follow_up.DAY
+
+    connector._record_follow_up_message("researcher", "t3", now[0], "掃除機は購入済み")
+    now[0] += follow_up.INITIAL_DELAY
+    generate.return_value = research_result(
+        [observations[0] | {"source_id": "t3", "closed": True}]
+    )
+    follow_up.tick()
+    assert list(read_state(connector).topics) == ["chair"]
+
+
+def test_new_post_during_research_discards_stale_work_and_error_waits(setup_follow_up):
+    now, _, connector, generate, send = setup_follow_up
+    connector._record_follow_up_message("researcher", "t1", now[0], "掃除機を検討")
+    now[0] += follow_up.INITIAL_DELAY
+
+    def receive_during_research(*args, **kwargs):
+        connector._record_follow_up_message("researcher", "t2", now[0], "もう買った")
+        return research_result(
+            [{"key": "vacuum", "context": "掃除機を検討", "source_id": "t1"}],
+            {
+                "topic_key": "vacuum",
+                "change_key": "PRICE",
+                "message": "値下がりしました。",
+                "source_url": "https://example.com/vacuum",
+            },
+        )
+
+    generate.side_effect = receive_during_research
+    follow_up.tick()
+    send.assert_not_called()
+    state = read_state(connector)
+    assert not state.topics
+    assert state.next_at() == now[0] + follow_up.INITIAL_DELAY
+
+    generate.side_effect = RuntimeError("provider unavailable")
+    now[0] += follow_up.INITIAL_DELAY
+    follow_up.tick()
+    now[0] += 60
+    follow_up.tick()
+    assert generate.call_count == 2
+
+
+def test_opt_out_and_agent_rebinding_do_not_use_old_context(setup_follow_up):
+    now, config, connector, generate, _ = setup_follow_up
+    connector._record_follow_up_message("researcher", "t1", now[0], "掃除機を検討")
+    now[0] += follow_up.INITIAL_DELAY
+    settings = config.connectors["my_telegram"]
+    settings["follow_up"]["enabled"] = False
+    follow_up.tick()
+    settings["follow_up"]["enabled"] = True
+    config.agents["other"] = AgentConfig(name="other")
+    settings["agent"] = "other"
+    follow_up.tick()
+    generate.assert_not_called()
+
+
+def test_telegram_poll_records_new_user_post_before_reply(
+    setup_follow_up, monkeypatch, tmp_path
+):
+    now, _, connector, _, _ = setup_follow_up
+    connector.state_file = tmp_path / "telegram_state.json"
+    connector.history_file = tmp_path / "telegram_history.jsonl"
+    timestamp = int(now[0]) - 30
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = json.dumps(
+        {
+            "ok": True,
+            "result": [
+                {
+                    "update_id": 321,
+                    "message": {
+                        "message_id": 123,
+                        "date": timestamp,
+                        "chat": {"id": 123},
+                        "from": {"id": 1, "is_bot": False},
+                        "text": "軽い掃除機を見ている",
+                    },
+                }
+            ],
+        }
+    ).encode()
+    monkeypatch.setattr(
+        "kage.connectors.telegram.urllib.request.urlopen", lambda *_a, **_kw: response
+    )
+    monkeypatch.setattr(connector, "_get_bot_identity", lambda: (None, None))
+    monkeypatch.setattr(
+        connector, "_post_reply", lambda _: ConnectorDelivery(posted_message_id="124")
+    )
+    monkeypatch.setattr("kage.config.get_global_config", follow_up.get_global_config)
+
+    def reply(*args, **kwargs):
+        state = read_state(connector)
+        assert state.last_user_at == timestamp
+        assert state.turns[-1].content == "軽い掃除機を見ている"
+        return {"stdout": "候補Aは軽いようです", "returncode": 0}
+
+    monkeypatch.setattr("kage.connectors.telegram.generate_logged_chat_reply", reply)
+    connector.poll_and_reply()
+    assert read_state(connector).turns[-1].reply == "候補Aは軽いようです"
+
+
+def test_cron_invokes_follow_up_after_connector_poll(monkeypatch):
+    from kage import scheduler
+
+    order = []
+    monkeypatch.setattr(scheduler, "get_projects", lambda: [])
+    monkeypatch.setattr(scheduler, "get_global_config", GlobalConfig)
+    monkeypatch.setattr(
+        "kage.connectors.runner.run_connectors", lambda: order.append("poll")
+    )
+    monkeypatch.setattr(
+        "kage.connectors.realtime_manager.manage_realtime_processes", lambda: None
+    )
+    monkeypatch.setattr("kage.quest.tick", lambda: None)
+    monkeypatch.setattr(follow_up, "tick", lambda: order.append("follow_up"))
+
+    scheduler.run_all_scheduled_tasks()
+
+    assert order == ["poll", "follow_up"]
+
+
+def test_follow_up_provider_cannot_bypass_scheduler_delivery(tmp_path, monkeypatch):
+    import sqlite3
+    import typer
+    from kage import agent
+
+    db_path = tmp_path / "kage.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE executions (id TEXT, agent_name TEXT, execution_kind TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO executions VALUES ('run-1', 'researcher', 'follow_up')"
+        )
+    monkeypatch.setattr(agent, "KAGE_DB_PATH", db_path)
+    monkeypatch.setenv("KAGE_RUN_ID", "run-1")
+    config = GlobalConfig(connectors={"my_telegram": {"agent": "researcher"}})
+
+    with pytest.raises(typer.Exit):
+        agent.assert_connector_command_allowed(config, "my_telegram")

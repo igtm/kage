@@ -222,7 +222,8 @@ def assert_connector_command_allowed(config: GlobalConfig, connector_name: str) 
             conn = sqlite3.connect(KAGE_DB_PATH)
             try:
                 row = conn.execute(
-                    "SELECT agent_name FROM executions WHERE id = ?", (run_id,)
+                    "SELECT agent_name, execution_kind FROM executions WHERE id = ?",
+                    (run_id,),
                 ).fetchone()
             finally:
                 conn.close()
@@ -232,6 +233,11 @@ def assert_connector_command_allowed(config: GlobalConfig, connector_name: str) 
             import typer
 
             typer.echo("Error: KAGE_RUN_ID does not identify a valid agent-scoped run.")
+            raise typer.Exit(1)
+        if row[1] == "follow_up":
+            import typer
+
+            typer.echo("Error: follow-up messages are delivered by the scheduler.")
             raise typer.Exit(1)
         current = str(row[0])
     else:

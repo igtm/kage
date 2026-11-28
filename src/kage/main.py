@@ -67,7 +67,7 @@ project_app = typer.Typer(help="Manage registered projects")
 app.add_typer(project_app, name="project")
 
 connector_app = typer.Typer(
-    help="Manage chat connectors (Discord, Slack, Telegram, etc.), including realtime chat, artifact uploads and incoming attachment downloads"
+    help="Manage chat connectors (Discord, Slack, Telegram, etc.), including realtime chat, opt-in follow-ups, and attachments"
 )
 app.add_typer(connector_app, name="connector")
 
@@ -1931,6 +1931,7 @@ def doctor():
     from rich.table import Table
     from .suspension import parse_suspension_deadline
     from .config import (
+        follow_up_enabled,
         get_global_config,
         KAGE_GLOBAL_DIR,
         KAGE_CONFIG_PATH,
@@ -2553,6 +2554,32 @@ def doctor():
                 is_poll = is_poll.unwrap()
             if hasattr(is_realtime, "unwrap"):
                 is_realtime = is_realtime.unwrap()
+            follow_up_config = c_dict.get("follow_up")
+            if follow_up_enabled(follow_up_config):
+                if is_poll or (is_realtime and c_type == "discord"):
+                    ok(
+                        f"connectors.{c_name}.follow_up",
+                        "会話からの自発調査が有効です"
+                        if is_ja
+                        else "Conversation follow-up is enabled",
+                    )
+                else:
+                    warn(
+                        f"connectors.{c_name}.follow_up",
+                        "会話の受信を有効にしてください"
+                        if is_ja
+                        else "Enable chat reception to collect conversation context",
+                    )
+            elif follow_up_config is not None and (
+                not isinstance(follow_up_config, dict)
+                or not isinstance(follow_up_config.get("enabled", False), bool)
+            ):
+                warn(
+                    f"connectors.{c_name}.follow_up",
+                    "enabled には TOML の真偽値を指定してください"
+                    if is_ja
+                    else "Use a TOML boolean for enabled",
+                )
             if is_poll and is_realtime:
                 warn(
                     f"connectors.{c_name}",
@@ -2999,6 +3026,7 @@ agent = "kage"            # bind to an [agents.<name>] table to isolate context
 
 > **⚠️ Security**: `poll = true` allows anyone in the chat to interact with the AI, which has full access to your PC. Task notifications (via `notify_connectors`) work even with `poll = false`.
 > **Typing indicator**: Telegram displays a typing indicator while generating a reply to a polled message.
+> **Follow-up**: Set `[connectors.my_telegram.follow_up]` with `enabled = true` to opt this chat into proactive research based on recent conversations. Existing `kage cron run` ticks only dispatch due checks.
 > **Artifacts**: Connector-aware runs export `KAGE_ARTIFACT_DIR` as a workspace-local staging directory (for example `.kage/tmp/connector-artifacts/<run_id>`). Incoming connector attachments are downloaded to `KAGE_ARTIFACT_DIR/incoming` for that run, and Telegram uploads every top-level file left in `KAGE_ARTIFACT_DIR` with the text reply or task notification, so leave only the intended final deliverables there and delete source Markdown/Marp/HTML, downloaded images, and other intermediate assets unless the user explicitly asked for them.
 > **Long-running requests**: From connector chat, use `kage dispatch --name <label> --prompt <instructions>` for detached one-off agent work. The child inherits the DB-anchored agent and uses a verified COMPLETE / CONTINUE / BLOCKED contract. Pending remote work continues in the same run for up to three provider turns; unresolved work is never reported as successful completion.
 """
@@ -3017,7 +3045,7 @@ if __name__ == "__main__":
 @connector_app.command("list")
 def connector_list():
     """List all configured connectors."""
-    from .config import get_global_config
+    from .config import follow_up_enabled, get_global_config
     from rich.console import Console
     from rich.table import Table
 
@@ -3064,6 +3092,8 @@ def connector_list():
             status_parts.append("[green]Poll ON[/green]")
         if is_realtime:
             status_parts.append("[magenta]Realtime ON[/magenta]")
+        if follow_up_enabled(c_dict.get("follow_up")):
+            status_parts.append("[cyan]Follow-up ON[/cyan]")
         status = " ".join(status_parts) if status_parts else "[dim]Inactive[/dim]"
 
         details = []

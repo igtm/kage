@@ -159,3 +159,7 @@ def run_all_scheduled_tasks():
     from .quest import tick as quest_tick
 
     quest_tick()
+
+    from .follow_up import tick as follow_up_tick
+
+    follow_up_tick()

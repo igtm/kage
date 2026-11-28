@@ -51,7 +51,16 @@ class AgentConfig(BaseModel):
     provider: Optional[str] = None
 
 
-class DiscordConnectorConfig(BaseModel):
+def follow_up_enabled(settings: object) -> bool:
+    """Only the TOML boolean true opts a connector in."""
+    return isinstance(settings, dict) and settings.get("enabled") is True
+
+
+class ConnectorConfig(BaseModel):
+    follow_up: object = None
+
+
+class DiscordConnectorConfig(ConnectorConfig):
     type: str = "discord"
     poll: bool = False
     realtime: bool = False
@@ -65,7 +74,7 @@ class DiscordConnectorConfig(BaseModel):
     agent: Optional[str] = None
 
 
-class SlackConnectorConfig(BaseModel):
+class SlackConnectorConfig(ConnectorConfig):
     type: str = "slack"
     poll: bool = False
     realtime: bool = False
@@ -79,7 +88,7 @@ class SlackConnectorConfig(BaseModel):
     agent: Optional[str] = None
 
 
-class TelegramConnectorConfig(BaseModel):
+class TelegramConnectorConfig(ConnectorConfig):
     type: str = "telegram"
     poll: bool = False
     realtime: bool = False
