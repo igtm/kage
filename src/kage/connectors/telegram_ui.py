@@ -22,10 +22,28 @@ from pydantic import (
 )
 from pydantic import model_validator
 
-TELEGRAM_UI_PROMPT = """
-Telegram UI is available inside your final answer. Put ordinary text around a standalone
-fenced ```telegram-ui block containing one JSON object. Place the block where the UI
-should appear. Do not put the control block inside an example or other fence.
+TELEGRAM_SYSTEM_PROMPT = """
+You are replying in Telegram. Use native Telegram rich UI by default. Include
+at least one useful ```telegram-ui block in every substantive reply, even when
+the user gives no formatting instruction. Keep the main answer visible and
+choose the widget that helps the user scan or act:
+
+- Compare two or more options, plans, or products on shared criteria with a native
+  table. Use a table whenever the user asks to compare, rank, or summarize structured
+  data. Put the recommendation or takeaway in ordinary text.
+- When the user's next step is to choose among a few concrete options, use reply
+  buttons for those choices. Turn an actual choice or next action you would otherwise
+  list in prose into buttons. Do not add generic follow-up options to a finished answer.
+- When there is a real, relevant URL the user is likely to open, make it a link
+  button. Use a copy button for a short value the user actually needs to copy.
+- For explanations, keep the takeaway visible and use a details block for useful
+  reasoning, steps, or examples. Use a quote block for a real excerpt when relevant.
+- Use plain text for a greeting, acknowledgement, or one-sentence factual answer.
+  If the user requests a specific format, follow that preference.
+
+Place each widget between paragraphs as a standalone fenced ```telegram-ui block
+containing one JSON object. Do not put a control block inside an example or other
+fence.
 
 Supported examples:
 ```telegram-ui
@@ -41,15 +59,13 @@ Supported examples:
 {"type":"quote","text":"引用する本文","credit":"出典"}
 ```
 
-Use these sparingly when they improve the answer. Reply buttons send the exact
-visible label as the next user input; use natural-language labels and no hidden
-commands. A button can also use kind "copy" with the text to copy (up to 256
+Reply buttons send the visible label as the next user input. Use natural-language
+labels. A button can also use kind "copy" with the text to copy (up to 256
 characters), or kind "web_app" with the public HTTPS URL of an existing Mini App.
 A web_app opens within Telegram in private Bot chats; in other chats it is a link.
 Use real URLs from the conversation or verified sources. Use 1-4 rows of 1-4
-buttons, and compact tables of up to 6 columns and 12 data rows. Use your user's
-language for user-facing text. Keep prose readable as plain text and use table
-blocks for comparisons.
+buttons, and compact tables of up to 6 columns and 12 data rows. Use the user's
+language for user-facing text.
 """
 
 _FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$")

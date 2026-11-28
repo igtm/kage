@@ -25,7 +25,7 @@ from ..runs import load_run_metadata, write_run_metadata
 from .base import BaseConnector
 from .telegram_ui import (
     CALLBACK_PREFIX,
-    TELEGRAM_UI_PROMPT,
+    TELEGRAM_SYSTEM_PROMPT,
     ButtonAction,
     ButtonActions,
     Buttons,
@@ -499,7 +499,9 @@ class TelegramConnector(BaseConnector):
             composed_system += (
                 f"\n\n[Connector Instructions]\n{self.config.system_prompt}"
             )
-        composed_system += f"\n\n[Telegram UI]\n{TELEGRAM_UI_PROMPT.strip()}"
+        composed_system += (
+            f"\n\n[Telegram System Prompt]\n{TELEGRAM_SYSTEM_PROMPT.strip()}"
+        )
 
         working_dir = self.config.working_dir or agent.default_working_dir
         from_user = target_msg.get("from", {})

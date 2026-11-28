@@ -151,7 +151,7 @@ Telegram replies use recent messages from the same chat and bound agent across p
 
 ### Telegram rich replies
 
-Place a standalone `telegram-ui` JSON fence at the point in a Telegram reply where a widget belongs. Use `buttons` with a caption and rows of `reply`, `link`, `copy`, or `web_app` buttons, or use `table`, `quote`, and `details` blocks. A reply button's label becomes the next user input. For a Mini App button, use the HTTPS URL of an existing application. Native WebView launch is available in private Bot chats.
+Use rich UI by default for substantive Telegram replies. Use a table for comparisons and reply buttons for concrete choices, even if the user did not request special formatting. Place a standalone `telegram-ui` JSON fence where the widget belongs. Use `buttons` with a caption and rows of `reply`, `link`, `copy`, or `web_app` buttons, or use `table`, `quote`, and `details` blocks. A reply button's label becomes the next user input. For a Mini App button, use the HTTPS URL of an existing application. Native WebView launch is available in private Bot chats.
 
 ### Proactive conversation follow-up
 
