@@ -1,10 +1,12 @@
 import json
 import mimetypes
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+
 from ..ai.chat import clean_ai_reply, generate_logged_chat_reply
 from ..artifacts import IncomingAttachmentPreparation
 from ..connector_payload import (
@@ -163,6 +165,31 @@ class TelegramConnector(BaseConnector):
         except Exception:
             pass
         return None, None
+
+    def _trigger_typing(self) -> None:
+        payload = {"chat_id": self.config.chat_id, "action": "typing"}
+        request = urllib.request.Request(
+            f"{self.api_base}/sendChatAction",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "kage-connector",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=2.0):
+                pass
+        except OSError:
+            # A failed typing indicator should never prevent a reply.
+            return
+
+    def _keep_typing_alive(self, stop_event: threading.Event) -> None:
+        # Telegram clears the indicator after at most five seconds.
+        while not stop_event.is_set():
+            self._trigger_typing()
+            if stop_event.wait(timeout=4.0):
+                break
 
     def poll_and_reply(self):
         if not self.config.bot_token or not self.config.chat_id:
@@ -328,22 +355,31 @@ class TelegramConnector(BaseConnector):
                 },
                 "agent_name": agent.name,
             }
-            reply_data = generate_logged_chat_reply(
-                prompt_with_history,
-                system_prompt=composed_system,
-                working_dir=working_dir,
-                run_name=self._build_run_name(),
-                metadata=connector_meta,
-                agent_name=agent.name,
-                run_id=self.inherit_parent_run_env(),
-                incoming_attachment_preparer=lambda artifact_dir: (
-                    self._prepare_incoming_attachments(
-                        artifact_dir,
-                        target_msg,
-                        has_text=bool(content),
-                    )
-                ),
+            stop_typing = threading.Event()
+            typing_thread = threading.Thread(
+                target=self._keep_typing_alive, args=(stop_typing,), daemon=True
             )
+            typing_thread.start()
+            try:
+                reply_data = generate_logged_chat_reply(
+                    prompt_with_history,
+                    system_prompt=composed_system,
+                    working_dir=working_dir,
+                    run_name=self._build_run_name(),
+                    metadata=connector_meta,
+                    agent_name=agent.name,
+                    run_id=self.inherit_parent_run_env(),
+                    incoming_attachment_preparer=lambda artifact_dir: (
+                        self._prepare_incoming_attachments(
+                            artifact_dir,
+                            target_msg,
+                            has_text=bool(content),
+                        )
+                    ),
+                )
+            finally:
+                stop_typing.set()
+                typing_thread.join(timeout=2.0)
             run_id = reply_data.get("run_id")
             reply_text = reply_data.get("stdout", "")
             if reply_data.get("skipped_execution"):

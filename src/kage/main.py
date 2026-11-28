@@ -2998,6 +2998,7 @@ agent = "kage"            # bind to an [agents.<name>] table to isolate context
 ```
 
 > **⚠️ Security**: `poll = true` allows anyone in the chat to interact with the AI, which has full access to your PC. Task notifications (via `notify_connectors`) work even with `poll = false`.
+> **Typing indicator**: Telegram displays a typing indicator while generating a reply to a polled message.
 > **Artifacts**: Connector-aware runs export `KAGE_ARTIFACT_DIR` as a workspace-local staging directory (for example `.kage/tmp/connector-artifacts/<run_id>`). Incoming connector attachments are downloaded to `KAGE_ARTIFACT_DIR/incoming` for that run, and Telegram uploads every top-level file left in `KAGE_ARTIFACT_DIR` with the text reply or task notification, so leave only the intended final deliverables there and delete source Markdown/Marp/HTML, downloaded images, and other intermediate assets unless the user explicitly asked for them.
 > **Long-running requests**: From connector chat, use `kage dispatch --name <label> --prompt <instructions>` for detached one-off agent work. The child inherits the DB-anchored agent and uses a verified COMPLETE / CONTINUE / BLOCKED contract. Pending remote work continues in the same run for up to three provider turns; unresolved work is never reported as successful completion.
 """

@@ -16,7 +16,7 @@ description: Autonomous AI Project Agent & Cron Task Runner. Orchestrates repeti
 - **Time Windows**: `allowed_hours: "9-17"` or `denied_hours: "12"`.
 - **Task Suspension**: `suspended_until` pauses future starts without changing `active`.
 - **State Persistence**: `.kage/memory/{task}/{date}.json`.
-- **Connectors**: Integrate with Discord/Slack/Telegram for task notifications (always on) and optional bi-directional chat (`poll = true` for polling or `realtime = true` for Discord instant replies; realtime listeners are managed by `kage cron run`).
+- **Connectors**: Integrate with Discord/Slack/Telegram for task notifications (always on) and optional bi-directional chat (`poll = true` for polling or `realtime = true` for Discord instant replies; realtime listeners are managed by `kage cron run`). Telegram shows a typing indicator while generating a reply.
 - **Layered Config**: `.kage/config.local.toml` > `.kage/config.toml` > `~/.kage/config.toml` > defaults.
 
 ## CLI

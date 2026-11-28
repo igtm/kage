@@ -307,7 +307,7 @@ Inside an agent run, the DB-anchored agent for `KAGE_RUN_ID` must match the conn
 
 For bi-directional chat, choose **one** mode per connector:
 
-- `poll = true` — fetch messages every minute via cron/launchd.
+- `poll = true` — fetch messages every minute via cron/launchd. Telegram shows a typing indicator while generating a reply.
 - `realtime = true` — Discord-only long-lived Gateway WebSocket listener with instant replies and a typing indicator.
 
 If you already have `kage cron run` in your crontab, realtime listeners are managed automatically: set `realtime = true` and the listener starts within one minute; remove it and the listener stops on the next cron tick. You can also manage them manually:

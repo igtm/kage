@@ -1,19 +1,24 @@
 import json
 import os
 import time
-from unittest.mock import patch, MagicMock
-from kage.connectors.discord import DiscordConnector
-from kage.connectors.slack import SlackConnector
-from kage.connectors.telegram import TelegramConnector
-from kage.connectors.base import (
-    ConnectorAttachment,
-    ConnectorMessage,
-)
+import urllib.error
+from threading import Event
+from unittest.mock import MagicMock, patch
+
+import pytest
+
 from kage.config import (
     DiscordConnectorConfig,
     SlackConnectorConfig,
     TelegramConnectorConfig,
 )
+from kage.connectors.base import (
+    ConnectorAttachment,
+    ConnectorMessage,
+)
+from kage.connectors.discord import DiscordConnector
+from kage.connectors.slack import SlackConnector
+from kage.connectors.telegram import TelegramConnector
 
 
 @patch("kage.connectors.base.BaseConnector._write_delivery_metadata")
@@ -312,12 +317,18 @@ def test_discord_prepare_incoming_attachments_marks_skip_for_attachment_only_fai
 # === Telegram Connector Tests ===
 
 
+@pytest.mark.parametrize("typing_fails", [False, True])
 @patch("kage.connectors.base.BaseConnector._write_delivery_metadata")
 @patch("kage.connectors.telegram.urllib.request.urlopen")
 @patch("kage.connectors.telegram.generate_logged_chat_reply")
 @patch("kage.connectors.telegram.write_run_metadata")
 def test_telegram_connector_poll_and_reply(
-    mock_write_metadata, mock_chat, mock_urlopen, mock_write_delivery, tmp_path
+    mock_write_metadata,
+    mock_chat,
+    mock_urlopen,
+    mock_write_delivery,
+    tmp_path,
+    typing_fails,
 ):
     import time
 
@@ -363,20 +374,35 @@ def test_telegram_connector_poll_and_reply(
         {"ok": True, "result": {"message_id": 2}}
     ).encode("utf-8")
 
-    # urlopen calls: getUpdates, getMe, sendMessage
-    mock_urlopen.side_effect = [
-        mock_updates_response,
-        mock_me_response,
-        mock_send_response,
-    ]
+    typing_started = Event()
 
-    # Mock AI reply
-    mock_chat.return_value = {
-        "stdout": "hello human",
-        "stderr": "",
-        "returncode": 0,
-        "run_id": "run-telegram-1",
-    }
+    def open_telegram(request, *, timeout=None):
+        endpoint = request.full_url.rsplit("/", 1)[-1].split("?")[0]
+        if endpoint == "sendChatAction":
+            assert request.get_method() == "POST"
+            assert json.loads(request.data) == {"chat_id": "789", "action": "typing"}
+            assert timeout == 2.0
+            typing_started.set()
+            if typing_fails:
+                raise urllib.error.URLError("typing unavailable")
+            return MagicMock()
+        return {
+            "getUpdates": mock_updates_response,
+            "getMe": mock_me_response,
+            "sendMessage": mock_send_response,
+        }[endpoint]
+
+    def generate_reply(*args, **kwargs):
+        assert typing_started.wait(timeout=2.0)
+        return {
+            "stdout": "hello human",
+            "stderr": "",
+            "returncode": 0,
+            "run_id": "run-telegram-1",
+        }
+
+    mock_urlopen.side_effect = open_telegram
+    mock_chat.side_effect = generate_reply
 
     connector.poll_and_reply()
 
@@ -399,6 +425,11 @@ def test_telegram_connector_poll_and_reply(
     assert all(entry["run_id"] == "run-telegram-1" for entry in history)
     mock_write_delivery.assert_called_once()
     mock_write_metadata.assert_called_once()
+    assert mock_write_metadata.call_args.args[1]["connector"]["posted_reply_id"] == "2"
+    assert [
+        call.args[0].full_url.rsplit("/", 1)[-1].split("?")[0]
+        for call in mock_urlopen.call_args_list
+    ] == ["getUpdates", "getMe", "sendChatAction", "sendMessage"]
 
 
 @patch("kage.connectors.base.BaseConnector._write_delivery_metadata")
@@ -452,11 +483,16 @@ def test_telegram_connector_poll_and_reply_attachment_only(
         {"ok": True, "result": {"message_id": 2}}
     ).encode("utf-8")
 
-    mock_urlopen.side_effect = [
-        mock_updates_response,
-        mock_me_response,
-        mock_send_response,
-    ]
+    def open_telegram(request, **kwargs):
+        endpoint = request.full_url.rsplit("/", 1)[-1].split("?")[0]
+        return {
+            "getUpdates": mock_updates_response,
+            "getMe": mock_me_response,
+            "sendChatAction": MagicMock(),
+            "sendMessage": mock_send_response,
+        }[endpoint]
+
+    mock_urlopen.side_effect = open_telegram
     mock_chat.return_value = {
         "stdout": "attachment handled",
         "stderr": "",
@@ -518,6 +554,28 @@ def test_telegram_connector_ignores_bot_messages(mock_urlopen, tmp_path):
     assert connector.state_file.exists()
     state = json.loads(connector.state_file.read_text())
     assert state["last_update_id"] == "200"
+    assert all(
+        not call.args[0].full_url.endswith("/sendChatAction")
+        for call in mock_urlopen.call_args_list
+    )
+
+
+def test_telegram_refreshes_typing_until_stopped():
+    connector = TelegramConnector(
+        "test_telegram", TelegramConnectorConfig(bot_token="token", chat_id="789")
+    )
+    stop_typing = MagicMock(spec=Event)
+    stop_typing.is_set.return_value = False
+    stop_typing.wait.side_effect = [False, True]
+
+    with patch.object(connector, "_trigger_typing") as trigger_typing:
+        connector._keep_typing_alive(stop_typing)
+
+    assert trigger_typing.call_count == 2
+    assert [call.kwargs for call in stop_typing.wait.call_args_list] == [
+        {"timeout": 4.0},
+        {"timeout": 4.0},
+    ]
 
 
 @patch("kage.connectors.base.BaseConnector._write_delivery_metadata")
