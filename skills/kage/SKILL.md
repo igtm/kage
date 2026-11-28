@@ -145,6 +145,8 @@ Realtime logs are written to `~/.kage/logs/connector-realtime-<name>.log` and ro
 
 > **⚠️ Security Warning**: Setting `poll = true` or `realtime = true` allows anyone in the channel to interact with the AI, which has **full access to your PC's file system and tools**. Only enable one chat mode, and only in private/trusted channels.
 
+Telegram replies use recent messages from the same chat and bound agent across polls, up to the configured `history_limit`.
+
 ### Proactive conversation follow-up
 
 Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector's bound agent infer recent interests and research changes worth sharing in the original chat. The existing `kage cron run` starts due research after six hours of user inactivity and stretches rechecks to 1, 3, 7, 14 and then 30 days. Follow-up stays off unless explicitly enabled with a TOML boolean.

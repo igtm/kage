@@ -1385,3 +1385,113 @@ def test_cleanup_old_logs_keeps_recent_and_removes_aged(tmp_path):
         remaining = sorted(base.parent.glob(f"{base.name}.*"))
         # 2 aged removed, then keep newest 5 of the remaining 5
         assert len(remaining) == 5
+
+
+def test_telegram_poll_uses_prior_turn_on_next_poll(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    connector = TelegramConnector(
+        "my_telegram",
+        TelegramConnectorConfig(poll=True, bot_token="token", chat_id="789"),
+    )
+    connector.state_file = tmp_path / "telegram_state.json"
+    connector.history_file = tmp_path / "telegram_history.jsonl"
+    monkeypatch.setattr("kage.runs.KAGE_LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(connector, "_get_bot_identity", lambda: ("999", "bot"))
+    monkeypatch.setattr(connector, "_trigger_typing", lambda: None)
+    replies = iter(("The model is Cedar.", "Confirmed."))
+    next_update = iter(((100, 1, "What is the model?"), (101, 3, "Repeat the name.")))
+    prompts = []
+
+    def open_request(request):
+        update_id, message_id, text = next(next_update)
+        if message_id == 3:
+            assert request.full_url.endswith("&offset=101")
+        update = {
+            "update_id": update_id,
+            "message": {
+                "message_id": message_id,
+                "date": int(time.time()),
+                "chat": {"id": 789},
+                "from": {"id": 42},
+                "text": text,
+            },
+        }
+        return BytesIO(json.dumps({"ok": True, "result": [update]}).encode())
+
+    def generate_reply(prompt, **_kwargs):
+        prompts.append(prompt)
+        return {
+            "stdout": next(replies),
+            "returncode": 0,
+            "run_id": f"run-{len(prompts)}",
+        }
+
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", open_request)
+    monkeypatch.setattr(
+        "kage.connectors.telegram.generate_logged_chat_reply", generate_reply
+    )
+    sent_ids = iter(("2", "4"))
+    monkeypatch.setattr(connector, "_send_text_chunk", lambda _: next(sent_ids))
+
+    connector.poll_and_reply()
+    connector.poll_and_reply()
+
+    assert "User: What is the model?\nAssistant: The model is Cedar." in prompts[1]
+    assert prompts[1].count("Repeat the name.") == 1
+
+
+def test_telegram_history_is_scoped_and_limited(tmp_path, monkeypatch):
+    from kage.runs import write_run_metadata
+
+    connector = TelegramConnector(
+        "my_telegram",
+        TelegramConnectorConfig(bot_token="token", chat_id="789", user_id="42"),
+    )
+    connector.history_file = tmp_path / "telegram_history.jsonl"
+    monkeypatch.setattr("kage.runs.KAGE_LOGS_DIR", tmp_path / "logs")
+    matching = {
+        "name": "my_telegram",
+        "type": "telegram",
+        "chat_id": "789",
+        "source_user_id": "42",
+        "source_message_id": "20",
+        "input_message": "matching user",
+        "posted_reply_id": "21",
+        "posted_reply_text": "matching reply",
+    }
+    for run_id, owner, metadata in (
+        ("matching", "example", matching),
+        ("other-agent", "other", matching | {"input_message": "foreign agent"}),
+        (
+            "other-chat",
+            "example",
+            matching | {"chat_id": "456", "input_message": "foreign chat"},
+        ),
+        (
+            "other-thread",
+            "example",
+            matching | {"message_thread_id": 4, "input_message": "foreign thread"},
+        ),
+        (
+            "other-user",
+            "example",
+            matching | {"source_user_id": "99", "input_message": "foreign user"},
+        ),
+    ):
+        connector._log_history("User", "record", run_id=run_id)
+        write_run_metadata(run_id, {"agent_name": owner, "connector": metadata})
+
+    target = {"message_id": 30, "text": "current question"}
+    batch = [
+        {"message_id": 20, "from": {"id": 42}, "text": "matching user"},
+        {"message_id": 22, "from": {"id": 99}, "text": "ignored sender"},
+        {"message_id": 23, "from": {"id": 42}, "text": "earlier in batch"},
+        target,
+    ]
+    assert connector._build_recent_history("example", target, batch, 10) == (
+        "User: matching user\nAssistant: matching reply\nUser: earlier in batch"
+    )
+    assert connector._build_recent_history("example", target, batch, 2) == (
+        "Assistant: matching reply\nUser: earlier in batch"
+    )

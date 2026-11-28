@@ -15,7 +15,7 @@ from ..connector_payload import (
     ConnectorMessage,
     normalize_connector_message,
 )
-from ..runs import write_run_metadata
+from ..runs import load_run_metadata, write_run_metadata
 from .base import BaseConnector
 
 DEFAULT_TELEGRAM_SYSTEM_PROMPT = """You are communicating with the user via Telegram.
@@ -191,6 +191,117 @@ class TelegramConnector(BaseConnector):
             if stop_event.wait(timeout=4.0):
                 break
 
+    def _recent_run_ids(self, limit: int) -> list[str]:
+        # Read a bounded tail, since this log can grow indefinitely.
+        tail_size = 256 * 1024
+        try:
+            with self.history_file.open("rb") as handle:
+                offset = max(0, handle.seek(0, 2) - tail_size)
+                handle.seek(offset)
+                if offset:
+                    handle.readline()
+                rows = handle.read(tail_size).splitlines()
+        except OSError:
+            return []
+
+        run_ids: dict[str, None] = {}
+        for line in reversed(rows):
+            try:
+                row = json.loads(line)
+            except (UnicodeError, ValueError):
+                continue
+            run_id = row.get("run_id") if isinstance(row, dict) else None
+            if (
+                isinstance(run_id, str)
+                and run_id not in {"", ".", ".."}
+                and Path(run_id).name == run_id
+            ):
+                run_ids[run_id] = None
+                if len(run_ids) >= limit:
+                    break
+        return list(run_ids)
+
+    def _build_recent_history(
+        self, agent_name: str, target: dict, messages: list[dict], limit: int
+    ) -> str:
+        target_id = target.get("message_id")
+        if not isinstance(target_id, int):
+            return ""
+        target_thread = target.get("message_thread_id")
+        history: dict[int, str] = {}
+
+        def add(message_id: object, role: str, content: str) -> None:
+            if isinstance(message_id, str) and message_id.isdecimal():
+                message_id = int(message_id)
+            if isinstance(message_id, int) and 0 < message_id < target_id and content:
+                history[message_id] = f"{role}: {content}"
+
+        # Existing JSONL entries are reused only when their run proves the chat,
+        # agent, and user match. The run also records which replies were delivered.
+        for run_id in self._recent_run_ids(limit * 3):
+            metadata = load_run_metadata(run_id)
+            source = metadata.get("connector")
+            if not isinstance(source, dict) or metadata.get("agent_name") != agent_name:
+                continue
+            if (
+                source.get("name") != self.name
+                or source.get("type") != self.config.type
+                or str(source.get("chat_id")) != str(self.config.chat_id)
+                or source.get("message_thread_id") != target_thread
+                or (
+                    self.config.user_id
+                    and str(source.get("source_user_id")) != str(self.config.user_id)
+                )
+            ):
+                continue
+            add(
+                source.get("source_message_id"),
+                "User",
+                self._build_history_entry(
+                    source.get("input_message") or "",
+                    source.get("input_attachment_names") or [],
+                ),
+            )
+            if "Failed to send a Telegram message chunk." not in (
+                source.get("attachment_errors") or []
+            ):
+                add(
+                    source.get("posted_reply_id"),
+                    "Assistant",
+                    source.get("posted_reply_text") or "",
+                )
+
+        for message in messages:
+            sender = message.get("from", {})
+            if (
+                sender.get("is_bot")
+                or message.get("message_thread_id") != target_thread
+                or (
+                    self.config.user_id
+                    and str(sender.get("id")) != str(self.config.user_id)
+                )
+            ):
+                continue
+            add(
+                message.get("message_id"),
+                "User",
+                self._build_history_entry(
+                    self._get_message_text(message),
+                    self._get_attachment_names(message),
+                ),
+            )
+
+        # Bound the bytes supplied to the provider CLI as well as the message count.
+        remaining = 24 * 1024
+        recent = []
+        for message_id in sorted(history, reverse=True)[:limit]:
+            entry = history[message_id].encode("utf-8")[:remaining]
+            recent.append(entry.decode("utf-8", errors="ignore"))
+            remaining -= len(entry) + 1
+            if remaining <= 0:
+                break
+        return "\n".join(reversed(recent))
+
     def poll_and_reply(self):
         if not self.config.bot_token or not self.config.chat_id:
             return
@@ -254,26 +365,6 @@ class TelegramConnector(BaseConnector):
         if not chat_messages:
             return
 
-        # Build recent message history
-        history_lines = []
-        for msg in chat_messages:
-            from_user = msg.get("from", {})
-            is_bot = from_user.get("is_bot", False)
-            content_text = self._get_message_text(msg)
-            if content_text:
-                if is_bot and bot_user_id and str(from_user.get("id")) == bot_user_id:
-                    role = "Assistant"
-                elif is_bot:
-                    role = "Bot"
-                else:
-                    first = from_user.get("first_name", "")
-                    last = from_user.get("last_name", "")
-                    role = f"{first} {last}".strip() or from_user.get(
-                        "username", "User"
-                    )
-                history_lines.append(f"{role}: {content_text}")
-        history_context = "\n".join(history_lines)
-
         # Find the single newest user message to respond to
         target_msg = None
 
@@ -312,17 +403,20 @@ class TelegramConnector(BaseConnector):
         if target_msg:
             content = self._get_message_text(target_msg)
             attachment_names = self._get_attachment_names(target_msg)
-            prompt_with_history = (
-                f"{identity_context}[Recent Chat History]\n{history_context}\n\n"
-                "[Current Instruction]\n"
-                f"{content or self._build_attachment_only_instruction()}"
-            )
             # agent 解決 + system_prompt 合成
             from ..config import get_global_config
             from ..agent import get_agent_for_connector, build_full_system_prompt
 
             config = get_global_config()
             agent = get_agent_for_connector(config, self.name, self._config_dict())
+            history_context = self._build_recent_history(
+                agent.name, target_msg, chat_messages, limit
+            )
+            prompt_with_history = (
+                f"{identity_context}[Recent Chat History]\n{history_context}\n\n"
+                "[Current Instruction]\n"
+                f"{content or self._build_attachment_only_instruction()}"
+            )
             composed_system = build_full_system_prompt(config, agent)
 
             system_prompt = self.config.system_prompt
@@ -342,6 +436,7 @@ class TelegramConnector(BaseConnector):
                     "type": self.config.type,
                     "chat_id": str(self.config.chat_id),
                     "conversation_id": str(self.config.chat_id),
+                    "message_thread_id": target_msg.get("message_thread_id"),
                     "source_message_id": str(target_msg.get("message_id", "")),
                     "source_user_id": str(from_user.get("id", "")),
                     "source_user_name": (
@@ -413,6 +508,7 @@ class TelegramConnector(BaseConnector):
                 write_run_metadata(
                     run_id,
                     {
+                        "agent_name": agent.name,
                         "connector": {
                             **connector_meta["connector"],
                             "posted_reply_id": delivery.posted_message_id,
@@ -424,7 +520,7 @@ class TelegramConnector(BaseConnector):
                                 item.name for item in delivery.skipped_attachments
                             ],
                             "attachment_errors": list(delivery.errors),
-                        }
+                        },
                     },
                 )
 

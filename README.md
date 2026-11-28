@@ -324,6 +324,8 @@ Realtime logs are written to `~/.kage/logs/connector-realtime-<name>.log` and ro
 
 > **⚠️ Security Warning**: `poll = true` or `realtime = true` allows anyone in the channel to interact with the AI, which has **full access to your PC's file system and tools**. Only enable one chat mode, and only in private/trusted channels.
 
+Telegram replies include recent messages from the same chat and bound agent across polls. Use the connector’s `history_limit` to set the maximum number of previous messages.
+
 ### Proactive conversation follow-up
 
 kage can infer an interest from a recent conversation, finish the relevant research, and send useful developments back to the same chat. For example, if a vacuum cleaner you discussed drops into your price range, kage can compare it with a newer model before advising you.
