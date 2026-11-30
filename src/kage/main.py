@@ -13,7 +13,10 @@ app = typer.Typer(
     add_completion=True,
 )
 
-isolation_app = typer.Typer(help="Run a dedicated Linux agent with rootless Podman")
+isolation_app = typer.Typer(
+    help="Run a dedicated Linux agent with rootless Podman. "
+    "Set workspace in /etc/kage/isolation/<profile>.toml to mount a host directory at /workspace."
+)
 app.add_typer(isolation_app, name="isolation")
 
 
@@ -2697,7 +2700,8 @@ def doctor():
         else:
             ok(
                 "Agent isolation",
-                "Linux and rootless Podman launcher available. Check each profile with kage isolation status.",
+                "Linux and rootless Podman launcher available. Check profile and optional "
+                "workspace access as the dedicated user with kage isolation status <profile>.",
             )
 
     # 7. Validate config files and task files

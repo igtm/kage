@@ -1,3 +1,4 @@
+import hashlib
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +60,46 @@ def test_run_containers_only_mount_private_agent_data(profile):
     assert str(profile.home) == profile.env["HOME"]
     assert "SSH_AUTH_SOCK" not in profile.env
     assert "CONTAINER_HOST" not in profile.env
+    old_settings = '{"user":"tenant","image":"localhost/kage:test","network":"none","memory_mb":1024,"cpus":1,"pids_limit":128}'
+    old_policy = f"1:demo:{profile.data}:{old_settings}"
+    assert profile.identity == hashlib.sha256(old_policy.encode()).hexdigest()
+
+
+def test_profile_mounts_workspace_separately(profile, tmp_path):
+    workspace = tmp_path / "workspace with spaces"
+    workspace.mkdir()
+    profile.profile.workspace = str(workspace)
+    agent = isolation.IsolatedAgent("demo")
+    args = agent._run_args()
+    volumes = [args[index + 1] for index, arg in enumerate(args) if arg == "--volume"]
+    assert volumes == [
+        f"{agent.data}:/home/kage:rw,nosuid,nodev,bind",
+        f"{workspace}:/workspace:rw,nosuid,nodev,bind,rprivate",
+    ]
+    assert agent.identity != profile.identity
+    workspace.rename(tmp_path / "old-workspace")
+    workspace.mkdir()
+    assert isolation.IsolatedAgent("demo").identity != agent.identity
+
+
+def test_profile_rejects_unsafe_workspace_sources(profile, tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    link = tmp_path / "alias"
+    link.symlink_to(workspace, target_is_directory=True)
+    file = tmp_path / "file"
+    file.touch()
+    for source, error in [
+        ("relative", "absolute host directory"),
+        (f"{workspace}:ro", "absolute host directory"),
+        (str(link), "without symlinks"),
+        (str(tmp_path / "missing"), "unavailable"),
+        (str(file), "accessible and writable"),
+        (str(profile.home), "cannot contain the agent data directory"),
+    ]:
+        profile.profile.workspace = source
+        with pytest.raises(isolation.IsolationError, match=error):
+            isolation.IsolatedAgent("demo")
 
 
 def test_tick_starts_once_and_runs_only_inside_container(profile, monkeypatch):

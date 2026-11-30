@@ -171,6 +171,8 @@ Follow-up uses ordinary connector prompts. Telegram can include rich blocks insi
 
 For host-enforced isolation use one dedicated Linux user and rootless Podman instance per agent. Keep OS cron as the trigger with `kage isolation tick <profile>`. Use `kage isolation exec <profile> -- doctor` from the dedicated host account for diagnostics. Profiles live in `/etc/kage/isolation/` and belong to the host administrator.
 
+Set `workspace` in the isolation profile to the absolute path of a writable host directory to bind it at `/workspace`. Configure the connector's `working_dir` or agent's `default_working_dir` using the container path. Stop cron and recreate the container after changing the mount.
+
 ## Agents & Multi-tenant Isolation
 
 An **Agent** is the top-level concept in kage. Each agent owns its projects, connectors, memory, and a system prompt, so conversations and state never cross between agents. The built-in agent `kage` always exists; connectors and projects with no explicit `agent` fall back to it.

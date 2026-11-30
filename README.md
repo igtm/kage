@@ -359,7 +359,7 @@ Follow-up uses conversations received after opt-in. The existing `kage cron run`
 
 ## Isolated Linux agents
 
-`kage isolation tick <profile>` runs the existing OS cron tick inside a persistent rootless Podman container under a dedicated Linux user. Keep one private home, configuration, database, and provider credentials per agent. The launcher fails if the Linux backend or profile is unavailable. See the [Linux isolation guide](docs/linux-agent-isolation.md).
+`kage isolation tick <profile>` runs the existing OS cron tick inside a persistent rootless Podman container under a dedicated Linux user. Keep one private home, configuration, database, and provider credentials per agent. Set `workspace` in the isolation profile to mount a selected host directory at `/workspace`. See the [Linux isolation guide](docs/linux-agent-isolation.md).
 
 ## Agents & Multi-tenant Isolation
 

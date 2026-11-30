@@ -21,6 +21,7 @@ PODMAN = Path("/usr/bin/podman")
 CGROUP_CONTROLLERS = Path("/sys/fs/cgroup/cgroup.controllers")
 CONTAINER = "kage-isolated"
 CONTAINER_HOME = "/home/kage"
+CONTAINER_WORKSPACE = "/workspace"
 PROFILE_LABEL = "io.kage.isolation.profile"
 # Changing the isolation policy requires replacing the existing container.
 POLICY_VERSION = 1
@@ -38,6 +39,7 @@ class Profile(BaseModel):
     memory_mb: int = Field(default=1024, ge=128)
     cpus: int = Field(default=1, ge=1)
     pids_limit: int = Field(default=128, ge=32)
+    workspace: str | None = None
 
 
 def backend_problem() -> str | None:
@@ -81,6 +83,28 @@ def _private_directory(path: Path, uid: int) -> None:
         )
 
 
+def _workspace_directory(source: str, data: Path) -> os.stat_result:
+    path = Path(source)
+    if not path.is_absolute() or any(char in source for char in ":,\r\n\0"):
+        raise IsolationError("Workspace must be an absolute host directory path.")
+    try:
+        canonical = path.resolve(strict=True)
+        info = path.stat()
+    except (OSError, RuntimeError) as exc:
+        raise IsolationError(f"Workspace is unavailable: {path}") from exc
+    if canonical != path:
+        raise IsolationError("Workspace must be a canonical path without symlinks.")
+    if data.resolve().is_relative_to(path):
+        raise IsolationError("Workspace cannot contain the agent data directory.")
+    if not stat.S_ISDIR(info.st_mode) or not os.access(
+        path, os.R_OK | os.W_OK | os.X_OK
+    ):
+        raise IsolationError(
+            f"Workspace must be a directory accessible and writable by the dedicated user: {path}"
+        )
+    return info
+
+
 class IsolatedAgent:
     def __init__(self, name: str):
         if problem := backend_problem():
@@ -120,7 +144,10 @@ class IsolatedAgent:
         _private_directory(runtime_dir, self.uid)
         self.env["XDG_RUNTIME_DIR"] = str(runtime_dir)
         self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
-        policy = f"{POLICY_VERSION}:{name}:{self.data}:{self.profile.model_dump_json()}"
+        policy = f"{POLICY_VERSION}:{name}:{self.data}:{self.profile.model_dump_json(exclude_none=True)}"
+        if self.profile.workspace is not None:
+            info = _workspace_directory(self.profile.workspace, self.data)
+            policy += f":{info.st_dev}:{info.st_ino}"
         self.identity = hashlib.sha256(policy.encode()).hexdigest()
         try:
             info = json.loads(
@@ -221,6 +248,12 @@ class IsolatedAgent:
             if self.profile.network == "outbound"
             else "none"
         )
+        workspace_mount = []
+        if self.profile.workspace is not None:
+            workspace_mount = [
+                "--volume",
+                f"{self.profile.workspace}:{CONTAINER_WORKSPACE}:rw,nosuid,nodev,bind,rprivate",
+            ]
         return [
             "run",
             "--detach",
@@ -252,6 +285,7 @@ class IsolatedAgent:
             "/tmp:rw,nosuid,nodev,size=128m",
             "--volume",
             f"{self.data}:{CONTAINER_HOME}:rw,nosuid,nodev,bind",
+            *workspace_mount,
             "--env",
             f"HOME={CONTAINER_HOME}",
             "--env",

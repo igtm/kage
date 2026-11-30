@@ -359,7 +359,7 @@ enabled = true
 
 ## Linux で agent を分離する
 
-専用 Linux ユーザーごとに rootless Podman コンテナを使い、OS cron から `kage isolation tick <profile>` を起動できます。HOME、設定、DB、プロバイダーの認証を agent ごとに分けられます。設定と移行手順は [Linux での agent 分離](docs/linux-agent-isolation.md) を参照してください。
+専用 Linux ユーザーごとに rootless Podman コンテナを使い、OS cron から `kage isolation tick <profile>` を起動できます。HOME、設定、DB、プロバイダーの認証を agent ごとに分けられます。隔離プロファイルの `workspace` で、指定したホストディレクトリをコンテナの `/workspace` にマウントできます。設定と移行手順は [Linux での agent 分離](docs/linux-agent-isolation.md) を参照してください。
 
 ## Agents と マルチテナント分離
 
