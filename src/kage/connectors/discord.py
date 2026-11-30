@@ -26,6 +26,8 @@ Please adhere to the following formatting rules:
 
 
 class DiscordConnector(BaseConnector):
+    default_system_prompt = DEFAULT_DISCORD_SYSTEM_PROMPT
+
     GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
     # GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
     GATEWAY_INTENTS = 37377
@@ -196,15 +198,8 @@ class DiscordConnector(BaseConnector):
         agent = get_agent_for_connector(config, self.name, self._config_dict())
         composed_system = build_full_system_prompt(config, agent)
 
-        system_prompt = self.config.system_prompt
-        if not system_prompt:
-            system_prompt = DEFAULT_DISCORD_SYSTEM_PROMPT
-
-        if system_prompt:
-            composed_system = (
-                f"{composed_system}\n\n[Connector Instructions]\n"
-                f"{system_prompt.strip()}"
-            )
+        if instructions := self.system_instructions():
+            composed_system += f"\n\n{instructions}"
         connector_meta = {
             "connector": {
                 "name": self.name,
