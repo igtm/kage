@@ -357,6 +357,10 @@ enabled = true
 
 有効化後に受信した会話を使います。最終ユーザー投稿から6時間空いてから、既存の `kage cron run` が期限に達した調査を実行します。間隔は前回の調査から1日、3日、7日、14日、30日と延び、以後は30日おきです。同じ話題が再び出れば初回の間隔に戻り、解決した話題は終了します。自発通知はコネクターあたり24時間で最大1通です。調査履歴は `kage runs` に記録されます。
 
+## Linux で agent を分離する
+
+専用 Linux ユーザーごとに rootless Podman コンテナを使い、OS cron から `kage isolation tick <profile>` を起動できます。HOME、設定、DB、プロバイダーの認証を agent ごとに分けられます。隔離プロファイルの `workspace` で、指定したホストディレクトリをコンテナの `/workspace` にマウントできます。設定と移行手順は [Linux での agent 分離](docs/linux-agent-isolation.md) を参照してください。
+
 ## Agents と マルチテナント分離
 
 **Agent** はプロジェクト・コネクター・memory・system_prompt を所有するトップ概念です。組込みの agent `kage` は常に存在し削除できません。明示的な `agent` が無い connector / project は `kage` にフォールバックします。独自 agent を定義すれば、connnector に別人格を与え、コンテキストが漏れないようにできます。例えばプライベート Discord を agent `private` に、公開 Discord を agent `public` に bind すれば、会話が cross-over することはありません。
