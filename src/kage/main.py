@@ -1,7 +1,7 @@
 import typer
 from click.shell_completion import CompletionItem
 from . import config as config_mod, daemon, db
-from typing import Optional
+from typing import Annotated, Optional
 from importlib import metadata
 from pathlib import Path
 import json
@@ -12,6 +12,64 @@ app = typer.Typer(
     help="kage - AI Native Cron Task Runner",
     add_completion=True,
 )
+
+isolation_app = typer.Typer(help="Run a dedicated Linux agent with rootless Podman")
+app.add_typer(isolation_app, name="isolation")
+
+
+def _isolation_action(profile: str, action: str, args: list[str] | None = None) -> None:
+    from .isolation import IsolatedAgent, IsolationError
+
+    try:
+        instance = IsolatedAgent(profile)
+        if action == "exec":
+            if status := instance.run_kage(args or []):
+                raise typer.Exit(status)
+        elif action == "stop":
+            instance.stop()
+        elif action == "start":
+            instance.start()
+        else:
+            typer.echo(instance.status())
+    except IsolationError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+
+@isolation_app.command("tick")
+def isolation_tick(profile: str):
+    """Run one kage cron tick inside the dedicated agent container."""
+    _isolation_action(profile, "exec", ["cron", "run"])
+
+
+@isolation_app.command("exec")
+def isolation_exec(
+    profile: str,
+    args: Annotated[
+        list[str], typer.Argument(help="Arguments passed to kage after --")
+    ],
+):
+    """Run a kage CLI command inside the dedicated agent container."""
+    _isolation_action(profile, "exec", args)
+
+
+@isolation_app.command("start")
+def isolation_start(profile: str):
+    """Start the dedicated agent container."""
+    _isolation_action(profile, "start")
+
+
+@isolation_app.command("stop")
+def isolation_stop(profile: str):
+    """Stop the agent container and its running jobs."""
+    _isolation_action(profile, "stop")
+
+
+@isolation_app.command("status")
+def isolation_status(profile: str):
+    """Show the dedicated agent container status."""
+    _isolation_action(profile, "status")
+
 
 cron_app = typer.Typer(help="OS-level scheduler (cron/launchd) management")
 app.add_typer(cron_app, name="cron")
@@ -1206,7 +1264,7 @@ def cron_restart():
 
 @cron_app.command("run")
 def cron_run():
-    """Run scheduled tasks once for the system scheduler."""
+    """Run scheduled tasks once. For isolated Linux agents, use kage isolation tick from cron."""
     from .scheduler import run_all_scheduled_tasks
 
     run_all_scheduled_tasks()
@@ -2630,6 +2688,17 @@ def doctor():
             t_connector_artifacts,
             t_connector_artifacts_detail_empty,
         )
+
+    from .isolation import PROFILE_DIR, backend_problem
+
+    if PROFILE_DIR.is_dir() and any(PROFILE_DIR.glob("*.toml")):
+        if problem := backend_problem():
+            warn("Agent isolation", problem)
+        else:
+            ok(
+                "Agent isolation",
+                "Linux and rootless Podman launcher available. Check each profile with kage isolation status.",
+            )
 
     # 7. Validate config files and task files
     if KAGE_CONFIG_PATH.exists():

@@ -167,6 +167,10 @@ Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector'
 Follow-up uses ordinary connector prompts. Telegram can include rich blocks inside its follow-up notice.
 
 
+## Isolated Linux agents
+
+For host-enforced isolation use one dedicated Linux user and rootless Podman instance per agent. Keep OS cron as the trigger with `kage isolation tick <profile>`. Use `kage isolation exec <profile> -- doctor` from the dedicated host account for diagnostics. Profiles live in `/etc/kage/isolation/` and belong to the host administrator.
+
 ## Agents & Multi-tenant Isolation
 
 An **Agent** is the top-level concept in kage. Each agent owns its projects, connectors, memory, and a system prompt, so conversations and state never cross between agents. The built-in agent `kage` always exists; connectors and projects with no explicit `agent` fall back to it.

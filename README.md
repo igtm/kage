@@ -357,6 +357,10 @@ enabled = true
 
 Follow-up uses conversations received after opt-in. The existing `kage cron run` dispatches due research after six hours of user inactivity. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Each connector can send at most one proactive message per twenty-four hours. Research appears in `kage runs`.
 
+## Isolated Linux agents
+
+`kage isolation tick <profile>` runs the existing OS cron tick inside a persistent rootless Podman container under a dedicated Linux user. Keep one private home, configuration, database, and provider credentials per agent. The launcher fails if the Linux backend or profile is unavailable. See the [Linux isolation guide](docs/linux-agent-isolation.md).
+
 ## Agents & Multi-tenant Isolation
 
 An **Agent** is a top-level concept that owns projects, connectors, memory, and a system prompt. The built-in agent `kage` always exists and cannot be removed; connectors and projects with no explicit agent fall back to it. Define your own agents to give connectors distinct personas and to prevent context from leaking between them — for example a private Discord channel can be bound to agent `private` while a public channel is bound to `public`, and conversations never cross over.
