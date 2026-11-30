@@ -29,6 +29,8 @@ __all__ = [
 
 
 class BaseConnector(ABC):
+    default_system_prompt = ""
+
     def __init__(self, name: str, config):
         self.name = name
         self.config = config
@@ -38,6 +40,10 @@ class BaseConnector(ABC):
         self.history_file = (
             Path.home() / ".kage" / "connectors" / f"{self.name}_history.jsonl"
         )
+
+    def system_instructions(self) -> str:
+        prompt = self.config.system_prompt or self.default_system_prompt
+        return f"[Connector Instructions]\n{prompt.strip()}" if prompt else ""
 
     def _resolve_agent_and_compose_system_prompt(self) -> str:
         """connector に bind された agent を解決し、

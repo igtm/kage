@@ -70,6 +70,12 @@ class TelegramConnector(BaseConnector):
         self.api_base = f"https://api.telegram.org/bot{self.config.bot_token}"
         self._bot_identity: tuple[str | None, str | None] = (None, None)
 
+    def system_instructions(self) -> str:
+        telegram_prompt = f"[Telegram System Prompt]\n{TELEGRAM_SYSTEM_PROMPT.strip()}"
+        return "\n\n".join(
+            filter(None, [super().system_instructions(), telegram_prompt])
+        )
+
     @staticmethod
     def _get_message_text(message: dict) -> str:
         return (message.get("text") or message.get("caption") or "").strip()
@@ -588,13 +594,8 @@ class TelegramConnector(BaseConnector):
         else:
             current_input = f"[Current Instruction]\n{content or self._build_attachment_only_instruction()}"
         prompt_with_history = f"{identity_context}[Recent Chat History]\n{history_context}\n\n{current_input}"
-        composed_system = build_full_system_prompt(config, agent)
-        if self.config.system_prompt:
-            composed_system += (
-                f"\n\n[Connector Instructions]\n{self.config.system_prompt}"
-            )
-        composed_system += (
-            f"\n\n[Telegram System Prompt]\n{TELEGRAM_SYSTEM_PROMPT.strip()}"
+        composed_system = (
+            f"{build_full_system_prompt(config, agent)}\n\n{self.system_instructions()}"
         )
 
         working_dir = self.config.working_dir or agent.default_working_dir

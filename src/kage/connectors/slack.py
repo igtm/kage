@@ -24,6 +24,8 @@ Please adhere to the following formatting rules:
 
 
 class SlackConnector(BaseConnector):
+    default_system_prompt = DEFAULT_SLACK_SYSTEM_PROMPT
+
     def __init__(self, name: str, config):
         super().__init__(name, config)
 
@@ -221,15 +223,8 @@ class SlackConnector(BaseConnector):
             agent = get_agent_for_connector(config, self.name, self._config_dict())
             composed_system = build_full_system_prompt(config, agent)
 
-            system_prompt = self.config.system_prompt
-            if not system_prompt:
-                system_prompt = DEFAULT_SLACK_SYSTEM_PROMPT
-
-            if system_prompt:
-                composed_system = (
-                    f"{composed_system}\n\n[Connector Instructions]\n"
-                    f"{system_prompt.strip()}"
-                )
+            if instructions := self.system_instructions():
+                composed_system += f"\n\n{instructions}"
             working_dir = self.config.working_dir or agent.default_working_dir
             connector_meta = {
                 "connector": {

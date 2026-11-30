@@ -7,6 +7,9 @@ from kage import follow_up
 from kage.config import AgentConfig, GlobalConfig, follow_up_enabled
 from kage.connector_payload import ConnectorDelivery
 from kage.connectors.runner import _build_connector
+from kage.connectors.telegram import TelegramConnector
+
+telegram_send_message = TelegramConnector.send_message
 
 
 @pytest.fixture
@@ -114,6 +117,48 @@ def test_uses_user_post_as_anchor_and_sends_only_significant_changes(setup_follo
     now[0] += 3 * follow_up.DAY
     follow_up.tick()
     send.assert_called_once()
+
+
+def test_telegram_follow_up_uses_connector_prompt_and_posts_rich_notice(
+    setup_follow_up, monkeypatch
+):
+    now, config, connector, generate, _ = setup_follow_up
+    monkeypatch.setattr(TelegramConnector, "send_message", telegram_send_message)
+    monkeypatch.setattr(
+        TelegramConnector, "_log_history", lambda *_args, **_kwargs: None
+    )
+    post = MagicMock(return_value={"ok": True, "result": {"message_id": 9}})
+    monkeypatch.setattr(TelegramConnector, "_post_ui_json", post)
+    config.connectors["my_telegram"]["system_prompt"] = "用語は日本語にする。"
+
+    connector._record_follow_up_message("researcher", "t1", now[0], "掃除機の比較")
+    now[0] += follow_up.INITIAL_DELAY
+    comparison = '```telegram-ui\n{"type":"table","headers":["候補","価格"],"rows":[["A","3万円"]]}\n```'
+    generate.return_value = research_result(
+        [{"key": "vacuum", "context": "A が値下がり", "source_id": "t1"}],
+        {
+            "topic_key": "vacuum",
+            "change_key": "A 30000",
+            "message": f"A が値下がりしました。\n{comparison}",
+            "source_url": "https://example.com/vacuum",
+        },
+    )
+    follow_up.tick()
+
+    kwargs = generate.call_args.kwargs
+    system_prompt = kwargs["system_prompt"]
+    assert "[Telegram System Prompt]" in system_prompt
+    assert "用語は日本語にする。" in system_prompt
+    assert "optional notice.message" in system_prompt
+    assert system_prompt.index("[Telegram System Prompt]") < system_prompt.index(
+        "Use read-only"
+    )
+    assert "connector" not in kwargs["metadata"]
+    method, payload = post.call_args.args
+    assert method == "sendRichMessage"
+    blocks = payload["rich_message"]["blocks"]
+    assert blocks[1]["type"] == "table"
+    assert blocks[-1]["text"] == "https://example.com/vacuum"
 
 
 def test_backoff_repeats_monthly_and_only_matching_topics_reset(setup_follow_up):

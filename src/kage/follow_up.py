@@ -69,6 +69,18 @@ message. No notice for minor changes, unchanged conclusions or unverified findin
 """
 
 
+TELEGRAM_NOTICE_INSTRUCTIONS = """
+Apply the Telegram formatting instructions to the optional notice.message
+string only. Put any useful telegram-ui block inside that string, using escaped
+newlines and quotation marks so the overall output remains one valid JSON
+object. For a comparison, use a compact table. For supporting details, use a
+details block. Use only rich elements that work without uploaded files. The
+read-only and delivery restrictions above take precedence over general
+connector instructions. Keep the verified link in notice.source_url; kage
+will append it when delivering the notice.
+"""
+
+
 class ChatTurn(BaseModel):
     id: str
     posted_at: float
@@ -335,11 +347,20 @@ def _research(
         },
         ensure_ascii=False,
     )
+    system_prompt = [
+        build_full_system_prompt(config, agent),
+        connector.system_instructions(),
+        RESEARCH_INSTRUCTIONS,
+    ]
+    if connector.config.type == "telegram":
+        system_prompt.append(TELEGRAM_NOTICE_INSTRUCTIONS)
     details = {"connector": connector.name, "due_topics": sorted(due)}
     try:
         reply = generate_logged_chat_reply(
             prompt,
-            system_prompt=f"{build_full_system_prompt(config, agent)}\n\n{RESEARCH_INSTRUCTIONS}",
+            system_prompt="\n\n".join(
+                part.strip() for part in system_prompt if part.strip()
+            ),
             working_dir=connector.config.working_dir or agent.default_working_dir,
             run_name=f"follow-up:{connector.name}",
             execution_kind="follow_up",
