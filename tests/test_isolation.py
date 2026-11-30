@@ -17,6 +17,9 @@ def profile(monkeypatch, tmp_path):
     home.mkdir(mode=0o700)
     (home / "kage-data").mkdir(mode=0o700)
     monkeypatch.setattr(isolation, "backend_problem", lambda: None)
+    controllers = tmp_path / "cgroup.controllers"
+    controllers.write_text("cpu memory pids")
+    monkeypatch.setattr(isolation, "CGROUP_CONTROLLERS", controllers)
     monkeypatch.setattr(isolation.os, "getuid", lambda: 1001)
     monkeypatch.setattr(isolation.os, "geteuid", lambda: 1001)
     monkeypatch.setattr(
@@ -30,7 +33,12 @@ def profile(monkeypatch, tmp_path):
 
     def podman(argv, **kwargs):
         if argv[4] == "info":
-            return subprocess.CompletedProcess(argv, 0, "true v2 systemd\n", "")
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                '{"host":{"security":{"rootless":true},"cgroupVersion":"v2","cgroupManager":"systemd"}}',
+                "",
+            )
         raise AssertionError(argv[4:])
 
     monkeypatch.setattr(isolation.subprocess, "run", podman)
@@ -127,3 +135,12 @@ def test_profile_and_directory_validation(tmp_path, monkeypatch):
         isolation._private_directory(exposed, exposed.stat().st_uid)
     with pytest.raises(ValueError):
         isolation.Profile(user="tenant", image="--privileged")
+
+
+def test_missing_memory_controller_stops_before_start(profile, monkeypatch):
+    isolation.CGROUP_CONTROLLERS.write_text("cpu pids")
+    podman = Mock()
+    monkeypatch.setattr(profile, "_podman", podman)
+    with pytest.raises(isolation.IsolationError, match="unavailable: memory"):
+        profile.start()
+    podman.assert_not_called()

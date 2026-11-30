@@ -10,7 +10,7 @@ OS cron
 
 ## ホストの準備
 
-1. Linux に Podman 5.4 以降、systemd と cgroup v2、コンテナ用の init（例 `catatonit`）、rootless 実行に必要な UID・GID マッピングを準備します。外部接続には `slirp4netns` も必要です。agent ごとに権限を絞った OS ユーザーを作成し、`sudo` や共有の管理グループへのアクセスを付与しません。
+1. Linux に Podman 5.4 以降、systemd と cgroup v2、コンテナ用の init（例 `catatonit`）、rootless 実行に必要な UID・GID マッピングを準備します。cgroup v2 では CPU・メモリ・プロセス数のコントローラーが必要です。外部接続には `slirp4netns` も必要です。agent ごとに権限を絞った OS ユーザーを作成し、`sudo` や共有の管理グループへのアクセスを付与しません。
 2. 各ユーザーの HOME とその直下の `kage-data` を、そのユーザーが所有するモード `0700` のディレクトリにします。ログアウト後にも cron から起動できるよう、管理者が `loginctl enable-linger <user>` でユーザーマネージャーを有効にします。ホストの kage CLI は各ユーザーから使えるパスにインストールします。
 3. [Containerfile.isolated](../Containerfile.isolated) をベースに、必要な AI プロバイダーの CLI やスキルの実行環境を追加したイメージを用意します。イメージは `/usr/local/bin/kage` と `/usr/bin/sleep` を含む必要があります。各ユーザーの rootless Podman ストレージにイメージを読み込んでください。たとえば、対象ユーザーが読めるソースツリーから `podman build -f Containerfile.isolated -t localhost/kage-agent:local-v1 .` でベースを作れます。認証情報はイメージに入れず、各ユーザーの `kage-data` に個別に配置します。
 4. 管理者が `/etc/kage/isolation/research.toml` を作成します。ファイルと親ディレクトリは root 所有とし、グループや他ユーザーの書き込み権限を外してください。

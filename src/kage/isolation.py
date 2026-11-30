@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -17,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 PROFILE_DIR = Path("/etc/kage/isolation")
 PODMAN = Path("/usr/bin/podman")
+CGROUP_CONTROLLERS = Path("/sys/fs/cgroup/cgroup.controllers")
 CONTAINER = "kage-isolated"
 CONTAINER_HOME = "/home/kage"
 PROFILE_LABEL = "io.kage.isolation.profile"
@@ -120,13 +122,22 @@ class IsolatedAgent:
         self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
         policy = f"{POLICY_VERSION}:{name}:{self.data}:{self.profile.model_dump_json()}"
         self.identity = hashlib.sha256(policy.encode()).hexdigest()
-        info = self._podman(
-            "info",
-            "--format",
-            "{{.Host.Security.Rootless}} {{.Host.CgroupVersion}} {{.Host.CgroupManager}}",
-            capture=True,
-        ).stdout.split()
-        if info != ["true", "v2", "systemd"]:
+        try:
+            info = json.loads(
+                self._podman("info", "--format", "json", capture=True).stdout
+            )
+            host = info["host"]
+            security = host["security"]
+            valid = (
+                security["rootless"] is True
+                and host["cgroupVersion"] == "v2"
+                and host["cgroupManager"] == "systemd"
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise IsolationError(
+                "Could not verify Podman's rootless and cgroup configuration."
+            ) from exc
+        if not valid:
             raise IsolationError(
                 "Rootless Podman with systemd and cgroup v2 is required."
             )
@@ -254,6 +265,17 @@ class IsolatedAgent:
         ]
 
     def start(self) -> str:
+        try:
+            enabled = set(CGROUP_CONTROLLERS.read_text().split())
+        except OSError as exc:
+            raise IsolationError(
+                "Could not verify the Linux cgroup controllers."
+            ) from exc
+        missing = {"cpu", "memory", "pids"} - enabled
+        if missing:
+            raise IsolationError(
+                f"Linux cgroup controllers are unavailable: {', '.join(sorted(missing))}."
+            )
         with self._lock():
             container = self._container()
             if container is None:
