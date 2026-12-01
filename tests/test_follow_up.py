@@ -161,6 +161,65 @@ def test_telegram_follow_up_uses_connector_prompt_and_posts_rich_notice(
     assert blocks[-1]["text"] == "https://example.com/vacuum"
 
 
+def test_long_follow_up_keeps_the_memo_and_delivers_all_telegram_chunks(
+    setup_follow_up, monkeypatch
+):
+    now, _, connector, generate, _ = setup_follow_up
+    monkeypatch.setattr(TelegramConnector, "send_message", telegram_send_message)
+    monkeypatch.setattr(TelegramConnector, "_log_history", lambda *_a, **_kw: None)
+    post = MagicMock(return_value="posted")
+    monkeypatch.setattr(TelegramConnector, "_send_text_chunk", post)
+    connector._record_follow_up_message("researcher", "t1", now[0], "掃除機の比較")
+    now[0] += follow_up.INITIAL_DELAY
+    context = "軽い掃除機の価格と条件。" * 100
+    message = "新型の発売日と従来機との違いです。" * 300
+    generate.return_value = research_result(
+        [{"key": "vacuum", "context": f"  {context}  ", "source_id": "t1"}],
+        {
+            "topic_key": "vacuum",
+            "change_key": "A 30000",
+            "message": message,
+        },
+    )
+
+    follow_up.tick()
+
+    state = read_state(connector)
+    assert state.retry_at == 0
+    assert state.turns[0].reviewed
+    assert state.topics["vacuum"].context == context
+    assert post.call_count > 1
+    assert "".join(call.args[0] for call in post.call_args_list) == message
+
+
+def test_valid_notice_survives_invalid_topic_memo(setup_follow_up):
+    now, _, connector, generate, send = setup_follow_up
+    connector._record_follow_up_message(
+        "researcher", "t1", now[0], "修正の進捗が気になる"
+    )
+    now[0] += follow_up.INITIAL_DELAY
+    notice = {
+        "topic_key": "fix",
+        "change_key": "regression test passes",
+        "message": "修正した箇所の回帰テストが通りました。",
+        "source_id": "t1",
+    }
+    generate.return_value = research_result([{"key": "fix", "context": 123}], notice)
+
+    follow_up.tick()
+
+    state = read_state(connector)
+    assert not state.topics
+    assert not state.turns[0].reviewed
+    assert state.retry_at == now[0] + follow_up.INITIAL_DELAY
+    assert send.call_args.args[0].text == notice["message"]
+    send.assert_called_once()
+
+    now[0] += follow_up.DAY
+    follow_up.tick()
+    send.assert_called_once()
+
+
 def test_backoff_repeats_monthly_and_only_matching_topics_reset(setup_follow_up):
     now, _, connector, generate, _ = setup_follow_up
     connector._record_follow_up_message(

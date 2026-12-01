@@ -346,7 +346,7 @@ Private chats support self-contained, touch-operated HTML messages with a `widge
 
 kage can infer an interest from a recent conversation, finish the relevant research, and send useful developments back to the same chat. For example, if a vacuum cleaner you discussed drops into your price range, kage can compare it with a newer model before advising you.
 
-Follow-up uses the same connector prompts as ordinary replies. Telegram notices can use rich blocks such as tables and expandable details.
+Follow-up uses the same connector prompts as ordinary replies. The AI decides whether a verified development or newly found information is worth sharing now. kage can deliver that notice even if saving the research memo needs a retry. Telegram notices can use rich blocks such as tables and expandable details.
 
 Follow-up is off by default. Add the following table to an existing connector to enable it for that connector's bound agent:
 

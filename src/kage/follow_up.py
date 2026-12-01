@@ -11,14 +11,14 @@ from contextlib import closing
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .agent import build_full_system_prompt, get_agent_for_connector
 from .ai.chat import clean_ai_reply, generate_logged_chat_reply
 from .config import (
+    KAGE_DB_PATH,
     AgentConfig,
     GlobalConfig,
-    KAGE_DB_PATH,
     follow_up_enabled,
     get_global_config,
 )
@@ -62,10 +62,12 @@ Return one JSON object with a "topics" array. Each item has:
 - "closed": true if the topic is resolved or no longer useful to track.
 Cover all due topics. Omit untouched topics and use an empty array when appropriate.
 Optionally return one "notice" object with "topic_key", a stable factual "change_key",
-"message" in the user's language, and "source_url" for a public, verified source.
-Include a notice only if a verified discovery materially changes what the user
-should do now. Explain the completed comparison and why it matters in a short
-message. No notice for minor changes, unchanged conclusions or unverified findings.
+"message" in the user's language, and "source_url" when there is a verified public
+source. For a new or revived topic, include the unreviewed user message "source_id"
+in the notice. Decide whether the user would benefit from knowing now. Notify when
+research confirms a meaningful development, useful new information, or relevant
+progress on something the user was doing. Explain what changed and why it matters.
+Leave the notice out for unchanged conclusions or unverified findings.
 """
 
 
@@ -76,8 +78,8 @@ newlines and quotation marks so the overall output remains one valid JSON
 object. For a comparison, use a compact table. For supporting details, use a
 details block. Use only rich elements that work without uploaded files. The
 read-only and delivery restrictions above take precedence over general
-connector instructions. Keep the verified link in notice.source_url; kage
-will append it when delivering the notice.
+connector instructions. If there is a verified public link, put it in
+notice.source_url; kage will append it when delivering the notice.
 """
 
 
@@ -120,8 +122,8 @@ class State(BaseModel):
 class Observation(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    key: str = Field(min_length=1, max_length=80)
-    context: str = Field(min_length=1, max_length=800)
+    key: str = Field(min_length=1)
+    context: str = Field(min_length=1)
     source_id: str | None = None
     closed: bool = False
 
@@ -129,17 +131,21 @@ class Observation(BaseModel):
 class Notice(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    topic_key: str
-    change_key: str = Field(min_length=1, max_length=200)
-    message: str = Field(min_length=1, max_length=1600)
-    source_url: str = Field(min_length=1, max_length=400)
+    topic_key: str = Field(min_length=1)
+    change_key: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    source_url: str | None = None
+    source_id: str | None = None
 
 
 class ResearchResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    topics: list[Observation] = Field(max_length=TOPIC_LIMIT * 2)
+    topics: object = None
     notice: Notice | None = None
+
+
+OBSERVATIONS = TypeAdapter(list[Observation])
 
 
 def _destination(connector: BaseConnector) -> str:
@@ -270,7 +276,7 @@ def _update_topics(
 ) -> None:
     unreviewed = {turn.id for turn in state.turns if not turn.reviewed and turn.content}
     seen: set[str] = set()
-    for observation in result.topics:
+    for observation in OBSERVATIONS.validate_python(result.topics):
         key = observation.key
         fresh = observation.source_id in unreviewed
         if key in seen or (key not in due and not fresh):
@@ -296,21 +302,24 @@ def _update_topics(
         turn.reviewed = True
 
 
-def _notice_text(state: State, result: ResearchResult, now: float) -> str | None:
+def _notice_text(
+    state: State, result: ResearchResult, due: set[str], now: float
+) -> str | None:
     notice = result.notice
-    if (
-        notice is None
-        or notice.topic_key not in state.topics
-        or notice.topic_key
-        not in {
-            observation.key for observation in result.topics if not observation.closed
-        }
+    if notice is None:
+        return None
+    observations = [
+        item
+        for item in (result.topics if isinstance(result.topics, list) else [])
+        if isinstance(item, dict) and item.get("key") == notice.topic_key
+    ]
+    if any(item.get("closed", False) is not False for item in observations):
+        return None
+    source_ids = [notice.source_id, *(item.get("source_id") for item in observations)]
+    if notice.topic_key not in due and not any(
+        not turn.reviewed and turn.content and turn.id in source_ids
+        for turn in state.turns
     ):
-        return None
-    source = urlsplit(notice.source_url)
-    if source.scheme not in {"https", "http"} or not source.hostname or source.username:
-        return None
-    if any(char.isspace() for char in notice.source_url):
         return None
     change_key = " ".join(notice.change_key.casefold().split())
     delivered = state.delivered_changes.setdefault(notice.topic_key, [])
@@ -320,7 +329,18 @@ def _notice_text(state: State, result: ResearchResult, now: float) -> str | None
     # must not cause the same unsolicited message to be sent again.
     delivered.append(change_key)
     state.last_notice_at = now
-    return f"{notice.message}\n{notice.source_url}"
+    if notice.source_url and not any(char.isspace() for char in notice.source_url):
+        try:
+            source = urlsplit(notice.source_url)
+            if (
+                source.scheme in {"https", "http"}
+                and source.hostname
+                and not source.username
+            ):
+                return f"{notice.message}\n{notice.source_url}"
+        except ValueError:
+            pass
+    return notice.message
 
 
 def _research(
@@ -377,10 +397,6 @@ def _research(
         if reply.get("returncode") != 0:
             raise ValueError("Provider failed")
         result = _parse_research(reply.get("stdout", ""))
-        updated = state.model_copy(deep=True)
-        _update_topics(updated, result, due, now)
-        message = _notice_text(updated, result, now)
-        updated.retry_at = 0
     except ValueError:
         state.retry_at = now + INITIAL_DELAY
         with conn:
@@ -390,6 +406,17 @@ def _research(
                 run_id, {"follow_up": {**details, "outcome": "retry"}}, merge=True
             )
         return
+
+    updated = state.model_copy(deep=True)
+    message = _notice_text(updated, result, due, now)
+    try:
+        _update_topics(updated, result, due, now)
+        updated.retry_at = 0
+    except ValueError:
+        # Rebuild the original topic state if validation failed after partial updates.
+        updated.topics = state.topics
+        updated.retry_at = now + INITIAL_DELAY
+        details["topics_outcome"] = "retry"
 
     current_config = get_global_config()
     settings = current_config.connectors.get(connector.name, {})
@@ -407,7 +434,9 @@ def _research(
         return
     with conn:
         applied = _save(conn, scope, revision, updated)
-    outcome = "checked" if applied else "new_conversation"
+    outcome = (
+        ("retry" if updated.retry_at else "checked") if applied else "new_conversation"
+    )
     if message and applied:
         outcome = "delivery_failed"
         try:
@@ -415,7 +444,7 @@ def _research(
                 ConnectorMessage(text=message, run_id=run_id)
             )
             if delivery.posted_message_id:
-                outcome = "sent"
+                outcome = "delivery_partial" if delivery.errors else "sent"
         finally:
             if run_id:
                 write_run_metadata(

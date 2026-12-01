@@ -164,7 +164,7 @@ Use `widget` (html, fallback, optional caption/height) for a self-contained HTML
 
 Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector's bound agent infer recent interests and research changes worth sharing in the original chat. The existing `kage cron run` starts due research after six hours of user inactivity and stretches rechecks to 1, 3, 7, 14 and then 30 days. Follow-up stays off unless explicitly enabled with a TOML boolean.
 
-Follow-up uses ordinary connector prompts. Telegram can include rich blocks inside its follow-up notice.
+Follow-up uses ordinary connector prompts. Return a notice when verified developments, useful new information, or relevant progress are worth sharing now. Include a verified public source link when available. Telegram can include rich blocks inside its follow-up notice.
 
 
 ## Isolated Linux agents
