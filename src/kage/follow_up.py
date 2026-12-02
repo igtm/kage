@@ -101,7 +101,6 @@ class State(BaseModel):
     turns: list[ChatTurn] = Field(default_factory=list)
     topics: dict[str, Topic] = Field(default_factory=dict)
     last_user_at: float
-    last_notice_at: float = 0
     delivered_changes: dict[str, list[str]] = Field(default_factory=dict)
     retry_at: float = 0
 
@@ -114,7 +113,6 @@ class State(BaseModel):
         return max(
             min(due),
             self.last_user_at + INITIAL_DELAY,
-            self.last_notice_at + DAY,
             self.retry_at,
         )
 
@@ -302,9 +300,7 @@ def _update_topics(
         turn.reviewed = True
 
 
-def _notice_text(
-    state: State, result: ResearchResult, due: set[str], now: float
-) -> str | None:
+def _notice_text(state: State, result: ResearchResult, due: set[str]) -> str | None:
     notice = result.notice
     if notice is None:
         return None
@@ -328,7 +324,6 @@ def _notice_text(
     # Reserve before contacting the connector. A partial or ambiguous delivery
     # must not cause the same unsolicited message to be sent again.
     delivered.append(change_key)
-    state.last_notice_at = now
     if notice.source_url and not any(char.isspace() for char in notice.source_url):
         try:
             source = urlsplit(notice.source_url)
@@ -408,7 +403,7 @@ def _research(
         return
 
     updated = state.model_copy(deep=True)
-    message = _notice_text(updated, result, due, now)
+    message = _notice_text(updated, result, due)
     try:
         _update_topics(updated, result, due, now)
         updated.retry_at = 0
@@ -467,19 +462,18 @@ def tick() -> None:
     try:
         with closing(_connect()) as conn:
             candidates = []
+            now = time.time()
             for name, settings in _filter_for_agent(config, enabled):
                 connector = _build_connector(name, settings)
                 if connector is None or not _destination(connector):
                     continue
                 agent = get_agent_for_connector(config, name, settings)
                 scope = _scope(connector, agent.name)
-                row = conn.execute(
-                    """SELECT next_at FROM connector_follow_ups
-                       WHERE scope = ? AND next_at <= ?""",
-                    (scope, time.time()),
-                ).fetchone()
-                if row is not None:
-                    candidates.append((row[0], scope, connector, agent))
+                # Stored next_at may come from a previous scheduling policy.
+                _, state = _load(conn, scope)
+                next_at = state.next_at() if state is not None else None
+                if next_at is not None and next_at <= now:
+                    candidates.append((next_at, scope, connector, agent))
             if not candidates:
                 return
             _, scope, connector, agent = min(candidates, key=lambda item: item[:2])

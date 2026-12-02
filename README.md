@@ -355,7 +355,7 @@ Follow-up is off by default. Add the following table to an existing connector to
 enabled = true
 ```
 
-Follow-up uses conversations received after opt-in. The existing `kage cron run` dispatches due research after six hours of user inactivity. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Each connector can send at most one proactive message per twenty-four hours. Research appears in `kage runs`.
+Follow-up uses conversations received after opt-in. The existing `kage cron run` checks new conversations after six hours of user inactivity, regardless of when the previous notice was sent. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. The same development is deduplicated. Research appears in `kage runs`.
 
 ## Isolated Linux agents
 
