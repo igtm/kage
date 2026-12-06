@@ -7,6 +7,7 @@ module tracks them with PID files and keeps one process per connector.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import signal
@@ -17,15 +18,27 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..config import KAGE_GLOBAL_DIR, get_global_config
+from ..config import KAGE_GLOBAL_DIR, get_global_config, get_project_connector_names
 from .runner import _build_connector
 
-RUN_DIR = KAGE_GLOBAL_DIR / "run"
+def _run_directory() -> Path:
+    root = os.environ.get("KAGE_REALTIME_RUN_DIR")
+    if not root:
+        return KAGE_GLOBAL_DIR / "run"
+    # A stopped container can retain its /tmp contents. PID files must only
+    # refer to listeners in the current Linux PID namespace.
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    namespace = Path("/proc/self/ns/pid").stat().st_ino
+    init_start = Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()[19]
+    return Path(root) / f"{boot_id}-{namespace}-{init_start}"
+
+
+RUN_DIR = _run_directory()
 LOG_DIR = KAGE_GLOBAL_DIR / "logs"
 
 # Lock files prevent multiple simultaneous `kage cron run` instances from
 # starting the same realtime connector twice.
-LOCK_DIR = KAGE_GLOBAL_DIR / "run" / "locks"
+LOCK_DIR = RUN_DIR / "locks"
 
 
 def _ensure_dirs() -> None:
@@ -34,19 +47,23 @@ def _ensure_dirs() -> None:
     LOCK_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _project_key(project_dir: Path | None = None) -> str:
+    return hashlib.sha256(os.fsencode(project_dir or Path.cwd())).hexdigest()[:24]
+
+
 def _pid_file(name: str) -> Path:
     _ensure_dirs()
-    return RUN_DIR / f"connector-realtime-{name}.pid"
+    return RUN_DIR / f"connector-realtime-{_project_key()}-{name}.pid"
 
 
 def _log_file(name: str) -> Path:
     _ensure_dirs()
-    return LOG_DIR / f"connector-realtime-{name}.log"
+    return LOG_DIR / f"connector-realtime-{_project_key()}-{name}.log"
 
 
 def _lock_file(name: str) -> Path:
     _ensure_dirs()
-    return LOCK_DIR / f"connector-realtime-{name}.lock"
+    return LOCK_DIR / f"connector-realtime-{_project_key()}-{name}.lock"
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -128,11 +145,14 @@ def _kage_command() -> list[str]:
     return [sys.executable, "-m", "kage"]
 
 
-def get_realtime_connector_names() -> list[str]:
+def get_realtime_connector_names(project_dir: Path | None = None) -> list[str]:
     """Return names of connectors configured with realtime=True."""
-    config = get_global_config()
+    config = get_global_config(workspace_dir=project_dir) if project_dir else get_global_config()
+    selected = get_project_connector_names(config, project_dir) if project_dir else config.connectors
     names: list[str] = []
     for name, c_dict in config.connectors.items():
+        if name not in selected:
+            continue
         connector = _build_connector(name, c_dict)
         if connector and connector.config.realtime:
             names.append(name)
@@ -294,8 +314,9 @@ def get_realtime_status() -> list[dict]:
     desired = set(get_realtime_connector_names())
 
     # Known PID files (running or stale)
-    pid_pattern = re.compile(r"connector-realtime-(.+)\.pid")
-    for pid_path in RUN_DIR.glob("connector-realtime-*.pid"):
+    prefix = f"connector-realtime-{_project_key()}-"
+    pid_pattern = re.compile(re.escape(prefix) + r"(.+)\.pid")
+    for pid_path in RUN_DIR.glob(f"{prefix}*.pid"):
         match = pid_pattern.match(pid_path.name)
         if not match:
             continue
@@ -329,13 +350,13 @@ def get_realtime_status() -> list[dict]:
     return status
 
 
-def manage_realtime_processes() -> None:
+def manage_realtime_processes(project_dir: Path | None = None) -> None:
     """Ensure configured realtime connectors are running.
 
     This function is called by ``kage cron run`` every minute.  It starts any
     missing realtime listeners and stops any that are no longer configured.
     """
-    desired = get_realtime_connector_names()
+    desired = get_realtime_connector_names(project_dir) if project_dir else get_realtime_connector_names()
     current_status = get_realtime_status()
     current_names = {s["name"] for s in current_status}
 

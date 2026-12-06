@@ -1,6 +1,7 @@
 import threading
+from pathlib import Path
 from ..agent import get_current_agent_name
-from ..config import get_global_config
+from ..config import get_global_config, get_project_connector_names
 from .base import BaseConnector
 from .discord import DiscordConnector
 from .slack import SlackConnector
@@ -78,12 +79,13 @@ def _filter_for_agent(config, items):
     return filtered
 
 
-def run_connectors():
+def run_connectors(project_dir: Path | None = None):
     """
     Run all connectors with poll=True concurrently and wait for them to finish polling and replying.
     """
-    config = get_global_config()
-    poll_candidates = [(name, c_dict) for name, c_dict in config.connectors.items()]
+    config = get_global_config(workspace_dir=project_dir) if project_dir else get_global_config()
+    names = get_project_connector_names(config, project_dir) if project_dir else config.connectors
+    poll_candidates = [(name, config.connectors[name]) for name in sorted(names) if name in config.connectors]
     scoped = _filter_for_agent(config, poll_candidates)
 
     poll_connectors = []

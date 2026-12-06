@@ -47,9 +47,9 @@ graph TD
 ## Core Mechanisms
 
 ### 1. Scheduler-Driven Execution
-`kage` itself does not run as a persistent background process (daemon) that consumes memory. Instead, it is invoked on-demand by OS standard tools like `cron` (Linux) or `launchd` (macOS) at specified intervals.
+`kage` itself does not run as a persistent background process (daemon) that consumes memory. Instead, it is invoked on-demand by OS standard tools like `cron` (Linux) or `launchd` (macOS) once a minute.
 
-- **`kage cron install`**: Registers `kage run` to the OS scheduler.
+- **`kage cron install <dir>`** registers a one-minute OS schedule for that project. With `--container`, the host invokes `kage cron run-in-container <dir>`, which runs `kage cron run /workspace` in a persistent rootless Podman container.
 - **Stateless Design**: Upon each execution, it evaluates the current context (`.kage/tasks` and `config.toml`). If a task needs to be run, it calls the AI engine. Once finished, the process exits.
 
 ### 2. Connectors

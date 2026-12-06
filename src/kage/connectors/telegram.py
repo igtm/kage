@@ -595,10 +595,10 @@ class TelegramConnector(BaseConnector):
             current_input = f"[Current Instruction]\n{content or self._build_attachment_only_instruction()}"
         prompt_with_history = f"{identity_context}[Recent Chat History]\n{history_context}\n\n{current_input}"
         composed_system = (
-            f"{build_full_system_prompt(config, agent)}\n\n{self.system_instructions()}"
+            f"{build_full_system_prompt(config, agent, project_dir=Path.cwd())}\n\n{self.system_instructions()}"
         )
 
-        working_dir = self.config.working_dir or agent.default_working_dir
+        working_dir = self.config.working_dir or agent.working_dir
         from_user = target_msg.get("from", {})
         connector_meta = {
             "connector": {

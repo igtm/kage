@@ -38,7 +38,7 @@ def test_get_agent_for_project_matches_working_dir():
     proj = "/tmp/agent-test-proj"
     cfg = GlobalConfig(
         agents={
-            "public": AgentConfig(name="public", default_working_dir=proj),
+            "public": AgentConfig(name="public", working_dir=proj),
         },
         default_agent="kage",
     )

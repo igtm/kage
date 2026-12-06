@@ -59,7 +59,7 @@ class BaseConnector(ABC):
         # pydantic model の dict 表現を取得（fieldsのみ）
         c_dict = self._config_dict()
         agent = get_agent_for_connector(config, self.name, c_dict)
-        return build_full_system_prompt(config, agent), agent
+        return build_full_system_prompt(config, agent, project_dir=Path.cwd()), agent
 
     def _config_dict(self) -> dict:
         # pydantic v2 BaseModel 系か plain object 兼務
@@ -86,7 +86,7 @@ class BaseConnector(ABC):
             return work_dir
         config = get_global_config()
         agent = get_agent_for_connector(config, self.name, self._config_dict())
-        return agent.default_working_dir
+        return agent.working_dir
 
     def inherit_parent_run_env(self) -> str | None:
         """ネスト実行時に最外周 KAGE_RUN_ID を維持。無ければ None（新規 run 扱い）。"""

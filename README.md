@@ -66,6 +66,7 @@ npx skills add https://github.com/igtm/kage
 cd your-project
 kage init         # Initialize kage in the current directory
 # Edit .kage/tasks/*.md to define your tasks
+kage cron install .
 kage ui           # Open the web dashboard
 ```
 
@@ -256,7 +257,7 @@ Cleanup old logs every midnight.
 | `kage quest show <id>` | Show a quest, its nodes, and edges |
 | `kage quest stop <id>` / `kage quest resume <id>` | Pause/resume a quest |
 | `kage quest abort-node <node_id>` | Force-abort a single quest node |
-| `kage onboard` | Global setup (cron, directories, DB) |
+| `kage onboard` | Initialize the user directories and database |
 | `kage init` | Initialize kage in the current directory |
 | `kage run <task>` | Run a specific task immediately; add `--force` to bypass suspension |
 | `kage exec -p "<prompt>"` | Execute an inline prompt once in the current directory without a task file |
@@ -267,9 +268,11 @@ Cleanup old logs every midnight.
 | `kage runs stop <exec_id>` | Stop a running execution |
 | `kage logs [<task>]` | Open raw logs for the latest run of a task, or merge all task logs when omitted |
 | `kage logs --run <exec_id>` | Open raw logs for a specific run |
-| `kage cron run` | Run the scheduler loop once (used by cron / launchd) |
-| `kage cron install` | Register to system scheduler |
-| `kage cron status` | Check background status |
+| `kage cron run <dir>` | Run the scheduler loop once (used by cron / launchd) |
+| `kage cron install <dir>` | Register to system scheduler |
+| `kage cron run-in-container <dir>` | Run one tick in the project’s rootless Podman container |
+| `kage cron status <dir>` | Check background status |
+| `kage container build <dir>` | Build the project’s configured image |
 | `kage task list` | List tasks with status, effective type, and provider/command |
 | `kage task show <name>` | Show detailed task configuration, suspension state, and prompt hash |
 | `kage task suspend <name> --for 2w` | Suspend future starts without changing `active` |
@@ -293,7 +296,7 @@ Cleanup old logs every midnight.
 
 Connectors integrate with external chat services (Discord, Slack, Telegram). Task notifications via `notify_connectors` are **always enabled** as long as credentials are configured.
 
-`kage exec -p "Explain this repository"` runs synchronously in the current directory without creating a task file or registering a project. It uses the existing project-agent resolution (falling back to the default agent, then built-in `kage`) and provider settings. The answer goes to stdout; the run ID and diagnostics go to stderr. Runs and raw logs are available through `kage runs` and `kage logs --run <run_id>`. Failures exit nonzero; Ctrl+C stops the provider process group and exits 130. Run this command from a human shell; execution from inside an agent run is rejected. JSON output and stdin input are not added by this command.
+`kage exec -p "Explain this repository"` runs synchronously in the current directory without creating a task file. It uses the existing project-agent resolution (falling back to the default agent, then built-in `kage`) and provider settings. The answer goes to stdout; the run ID and diagnostics go to stderr. Runs and raw logs are available through `kage runs` and `kage logs --run <run_id>`. Failures exit nonzero; Ctrl+C stops the provider process group and exits 130. Run this command from a human shell; execution from inside an agent run is rejected. JSON output and stdin input are not added by this command.
 
 For lengthy one-off work requested in connector chat, use `kage dispatch --name <label> --prompt <instructions>`. It creates a new detached run, returns its run ID immediately, and automatically sends the eventual result back to the source connector. No task Markdown is required. The command accepts no agent or connector option: both are derived from the source `KAGE_RUN_ID`, the child run keeps the same immutable agent binding, and cross-agent connector delivery is rejected. The worker uses a machine-readable `COMPLETE` / `CONTINUE` / `BLOCKED` contract. Pending remote work continues in the same run for up to three provider turns, reusing operation identifiers from prior output. A completion claim that still describes pending or missing work is rejected; exhausted continuations and abandoned background tasks end as errors instead of false successes. Antigravity structured `print_timeout` failures (exit 3) also continue within that three-turn limit. Workers save operation IDs and completed steps in `.kage/tmp/dispatch-<run_id>.md`, use foreground polls of at most 30 seconds, and are instructed to return a checkpoint before ten minutes so they can resume before the built-in 15-minute print timeout. Other provider failures remain terminal.
 
@@ -312,7 +315,7 @@ For bi-directional chat, choose **one** mode per connector:
 
 For Telegram realtime, set `poll = false` and use a bot token dedicated to that receiving connector. The bot must use a single update receiver and have its webhook disabled.
 
-If you already have `kage cron run` in your crontab, realtime listeners are managed automatically: set `realtime = true` and the listener starts within one minute; remove it and the listener stops on the next cron tick. You can also manage them manually:
+If you already have `kage cron run <dir>` in your crontab, realtime listeners are managed automatically: set `realtime = true` and the listener starts within one minute; remove it and the listener stops on the next cron tick. You can also manage them manually:
 
 ```bash
 kage connector realtime start [name]   # start detached listener(s)
@@ -355,11 +358,11 @@ Follow-up is off by default. Add the following table to an existing connector to
 enabled = true
 ```
 
-Follow-up uses conversations received after opt-in. The existing `kage cron run` dispatches due research after six hours of user inactivity. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Each connector can send at most one proactive message per twenty-four hours. Research appears in `kage runs`.
+Follow-up uses conversations received after opt-in. The existing `kage cron run <dir>` dispatches due research after six hours of user inactivity. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Each connector can send at most one proactive message per twenty-four hours. Research appears in `kage runs`.
 
 ## Isolated Linux agents
 
-`kage isolation tick <profile>` runs the existing OS cron tick inside a persistent rootless Podman container under a dedicated Linux user. Keep one private home, configuration, database, and provider credentials per agent. Set `workspace` in the isolation profile to mount a selected host directory at `/workspace`. See the [Linux isolation guide](docs/linux-agent-isolation.md).
+Store `[container]` in the project's `.kage/config.toml`. Each project can use the root `Dockerfile` with `build = "."` or specify a prebuilt `image`. Use `kage container build .` for an explicit build, then `kage cron install . --container` to register its one-minute host schedule. The project directory is bind-mounted at `/workspace` and its realtime listeners run in the persistent container. Use a dedicated Linux user for each agent that needs an OS-level boundary. See the [Linux container guide](docs/linux-agent-containers.md).
 
 ## Agents & Multi-tenant Isolation
 
@@ -371,11 +374,11 @@ system_prompt = """
 You are the public-facing assistant. Answer briefly and politely.
 Do not mention private projects or other agents.
 """
-default_working_dir = "~/projects/public"
+working_dir = "~/projects/public"
 
 [agents.private]
 system_prompt = "You are the user's private assistant. Be terse and direct."
-default_working_dir = "~/projects/private"
+working_dir = "~/projects/private"
 
 [connectors.discord_public]
 type = "discord"
@@ -413,11 +416,8 @@ kage memory search <query>                    # substring search across bodies
 
 Memory is scoped per agent (not per task), overwrite-style (latest state only, `updated_at` is refreshed), and `kage memory` commands are themselves scoped to the current agent when run from within an agent context. The previous per-task memory system (`.kage/memory/<task>/YYYY-MM-DD.json` and `task.json`) has been removed; the install migration backs up and replaces legacy `system_prompt.md` files and archives legacy memory directories.
 
-### macOS launchd Specific Settings
-On macOS, `kage` uses `launchd` instead of `cron`. You can further customize its behavior in `config.toml`:
-
-- `darwin_launchd_interval_seconds`: Set the launch interval in seconds (minimum `15`).
-- `darwin_launchd_keep_alive`: Set to `true` to keep the process running (not recommended for simple polling).
+### macOS launchd
+Each project is registered as a separate one-minute launchd job on macOS.
 
 `kage runs` is the run-history view. By default it shows a compact table with relative timestamps like `4h ago`; add `--absolute-time` to show detailed local timestamps again. `kage logs` is the raw-output viewer backed by per-run log files (`stdout.log`, `stderr.log`, `events.jsonl`). `kage logs <task>` opens the latest run for one task, while bare `kage logs` merges all task logs in chronological order. Use `--follow` or `-f` to keep tailing appended output.
 

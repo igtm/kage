@@ -66,8 +66,8 @@ def get_agent(config: GlobalConfig, name: Optional[str]) -> AgentConfig:
 
 def _agent_projects(agent: AgentConfig) -> list[Path]:
     projects: list[Path] = []
-    if agent.default_working_dir:
-        projects.append(Path(agent.default_working_dir).expanduser())
+    if agent.working_dir:
+        projects.append(Path(agent.working_dir).expanduser())
     for extra in agent.extra_project_dirs:
         projects.append(Path(extra).expanduser())
     return [p for p in projects]
@@ -134,17 +134,19 @@ def _load_workspace_system_prompt(workspace_dir: Optional[Path]) -> Optional[str
     return None
 
 
-def build_agent_system_prompt(config: GlobalConfig, agent: AgentConfig) -> str:
+def build_agent_system_prompt(
+    config: GlobalConfig, agent: AgentConfig, *, project_dir: Path | None = None
+) -> str:
     """agent の system_prompt を構築。ISOLATION RULE + (agent.system_prompt > workspace md > global)。
     memory headings XML を含まず（build_full_system_prompt で合成）。
     """
     body = agent.system_prompt
     if not body:
-        ws = (
-            Path(agent.default_working_dir).expanduser()
-            if agent.default_working_dir
-            else None
-        )
+        ws = project_dir
+        if agent.working_dir:
+            ws = Path(agent.working_dir).expanduser()
+            if project_dir is not None:
+                ws = project_dir / ws
         body = _load_workspace_system_prompt(ws)
     if not body:
         body = config.system_prompt
@@ -154,9 +156,11 @@ def build_agent_system_prompt(config: GlobalConfig, agent: AgentConfig) -> str:
     return "\n\n".join(parts)
 
 
-def build_full_system_prompt(config: GlobalConfig, agent: AgentConfig) -> str:
+def build_full_system_prompt(
+    config: GlobalConfig, agent: AgentConfig, *, project_dir: Path | None = None
+) -> str:
     """ISOLATION + system_prompt + memory headings XML を結合。"""
-    parts = [build_agent_system_prompt(config, agent)]
+    parts = [build_agent_system_prompt(config, agent, project_dir=project_dir)]
     # memory headings XML を注入（遅延 import で循環回避）
     try:
         from .memory import build_memory_headings_xml

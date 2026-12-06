@@ -6,7 +6,7 @@ from kage.parser import TaskDef
 from kage.web import INDEX_HTML, get_config_api
 
 
-def test_get_config_api_includes_compiled_state(mocker, tmp_path: Path):
+def test_get_config_api_includes_compiled_state(mocker, tmp_path: Path, monkeypatch):
     project_dir = tmp_path / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.md"
     task_file.parent.mkdir(parents=True)
@@ -37,7 +37,7 @@ def test_get_config_api_includes_compiled_state(mocker, tmp_path: Path):
             workspace_cfg if workspace_dir else global_cfg
         ),
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
     mocker.patch(
         "kage.parser.load_project_tasks",
         return_value=[(task_file, SimpleNamespace(task=task))],

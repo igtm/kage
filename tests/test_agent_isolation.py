@@ -69,8 +69,8 @@ def test_assert_task_command_allowed_blocks_cross_agent(monkeypatch, isolated_db
 
     cfg = GlobalConfig(
         agents={
-            "public": AgentConfig(name="public", default_working_dir="/proj-public"),
-            "private": AgentConfig(name="private", default_working_dir="/proj-private"),
+            "public": AgentConfig(name="public", working_dir="/proj-public"),
+            "private": AgentConfig(name="private", working_dir="/proj-private"),
         },
         default_agent="kage",
     )

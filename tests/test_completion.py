@@ -5,11 +5,12 @@ from kage.main import _complete_run_ids, _complete_task_names
 from kage.runs import RunRecord
 
 
-def test_complete_task_names_collapses_duplicates_and_filters(mocker, tmp_path: Path):
+def test_complete_task_names_uses_current_project(mocker, tmp_path: Path, monkeypatch):
     proj_a = tmp_path / "proj-a"
     proj_b = tmp_path / "proj-b"
 
-    mocker.patch("kage.scheduler.get_projects", return_value=[proj_a, proj_b])
+    proj_a.mkdir()
+    monkeypatch.chdir(proj_a)
 
     fake_tasks = {
         proj_a: [
@@ -36,7 +37,7 @@ def test_complete_task_names_collapses_duplicates_and_filters(mocker, tmp_path: 
 
     items = _complete_task_names(None, [], "sh")
 
-    assert items == [("Shared Task", "2 projects")]
+    assert items == [("Shared Task", "proj-a")]
 
 
 def test_complete_run_ids_returns_recent_matching_runs(mocker):

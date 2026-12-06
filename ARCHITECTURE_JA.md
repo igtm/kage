@@ -47,9 +47,9 @@ graph TD
 ## 核心メカニズム (Core Mechanisms)
 
 ### 1. スケジューラー駆動型実行
-`kage` 自体は常駐プロセス（デーモン）として常にメモリを消費し続けるのではなく、OS 標準の `cron` (Linux) や `launchd` (macOS) によって、指定された間隔（1分ごと、あるいは数秒ごと）で「その都度」起動されます。
+`kage` 自体は常駐プロセス（デーモン）として常にメモリを消費し続けるのではなく、OS 標準の `cron` (Linux) や `launchd` (macOS) によって、1分間隔で「その都度」起動されます。
 
-- **`kage cron install`**: OS のスケジューラーに `kage run` を登録します。
+- **`kage cron install <dir>`** はプロジェクトごとの毎分実行を登録します。`--container` を付けると、ホストは `kage cron run-in-container <dir>` を起動し、常駐する rootless Podman コンテナ内で `kage cron run /workspace` を実行します。
 - **ステートレスな設計**: 起動のたびに現在のコンテキスト（`.kage/tasks` や `config.toml`）を評価し、実行が必要なタスクがあれば AI を呼び出します。実行が終わればプロセスは終了します。
 
 ### 2. コネクター

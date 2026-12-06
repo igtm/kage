@@ -1127,7 +1127,7 @@ def _apply_owner_action(
         )
 
 
-def tick(dry_run: bool = False) -> list[dict]:
+def tick(dry_run: bool = False, *, project_dir: Path | None = None) -> list[dict]:
     """Advance every active quest by at most one node each.
 
     Called once per ``kage cron run`` tick. Returns a list of dispatch summaries.
@@ -1135,6 +1135,8 @@ def tick(dry_run: bool = False) -> list[dict]:
     summaries: list[dict] = []
     quests = list_quests(status_filter=QUEST_STATUS_ACTIVE)
     for quest in quests:
+        if project_dir is not None and Path(quest.project_path).resolve() != project_dir:
+            continue
         if quest.agent_runs >= quest.max_agent_runs:
             set_quest_status(quest.id, QUEST_STATUS_TERMINATED)
             summaries.append(

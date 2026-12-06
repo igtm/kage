@@ -2125,7 +2125,6 @@ def get_run_logs(
 @app.get("/api/config")
 def get_config_api():
     from .compiler import compiled_task_indicator
-    from .scheduler import get_projects
     from .parser import load_project_tasks
     from .suspension import get_suspension_status
     from datetime import datetime, timezone as dt_timezone
@@ -2133,96 +2132,95 @@ def get_config_api():
     from croniter import croniter
 
     config = get_global_config()
-    projects = get_projects()
+    proj_dir = Path.cwd()
 
     all_tasks = []
-    for proj_dir in projects:
-        merged_cfg = get_global_config(workspace_dir=proj_dir)
-        # Setup timezone for calculating next run
-        tz_name = merged_cfg.timezone or config.timezone
-        try:
-            tz = zoneinfo.ZoneInfo(tz_name)
-        except Exception:
-            tz = dt_timezone.utc
-        tasks = load_project_tasks(proj_dir)
-        for toml_path, task_def in tasks:
-            t = task_def.task
-            compiled = compiled_task_indicator(t, toml_path)
-            explicit_provider = t.provider or (
-                t.ai.engine if (t.ai and t.ai.engine) else None
+    merged_cfg = get_global_config(workspace_dir=proj_dir)
+    # Setup timezone for calculating next run
+    tz_name = merged_cfg.timezone or config.timezone
+    try:
+        tz = zoneinfo.ZoneInfo(tz_name)
+    except Exception:
+        tz = dt_timezone.utc
+    tasks = load_project_tasks(proj_dir)
+    for toml_path, task_def in tasks:
+        t = task_def.task
+        compiled = compiled_task_indicator(t, toml_path)
+        explicit_provider = t.provider or (
+            t.ai.engine if (t.ai and t.ai.engine) else None
+        )
+        effective_provider = explicit_provider or merged_cfg.default_ai_engine
+        provider_display = None
+        if t.prompt and not t.command:
+            provider_display = (
+                effective_provider
+                if explicit_provider or not effective_provider
+                else f"{effective_provider} (Inherited)"
             )
-            effective_provider = explicit_provider or merged_cfg.default_ai_engine
-            provider_display = None
-            if t.prompt and not t.command:
-                provider_display = (
-                    effective_provider
-                    if explicit_provider or not effective_provider
-                    else f"{effective_provider} (Inherited)"
-                )
-            type_display = "Shell"
-            if t.prompt and not t.command:
-                type_display = (
-                    "Prompt (Compiled)"
-                    if compiled["state"] in {"fresh", "stale"}
-                    else "Prompt"
-                )
-
-            # Use task-specific timezone if defined, otherwise fallback to global
-            task_tz = tz
-            task_tz_name = t.timezone or tz_name
-            if t.timezone:
-                try:
-                    task_tz = zoneinfo.ZoneInfo(t.timezone)
-                except Exception:
-                    pass
-
-            task_now = datetime.now(task_tz)
-            suspension = get_suspension_status(
-                t,
-                now=task_now,
-                tz_name=task_tz_name,
+        type_display = "Shell"
+        if t.prompt and not t.command:
+            type_display = (
+                "Prompt (Compiled)"
+                if compiled["state"] in {"fresh", "stale"}
+                else "Prompt"
             )
-            next_run_str = ""
+
+        # Use task-specific timezone if defined, otherwise fallback to global
+        task_tz = tz
+        task_tz_name = t.timezone or tz_name
+        if t.timezone:
             try:
-                itr = croniter(t.cron, task_now)
-                next_dt = itr.get_next(datetime)
-                # Return ISO format for frontend to parse in browser timezone
-                next_run_str = next_dt.isoformat()
+                task_tz = zoneinfo.ZoneInfo(t.timezone)
             except Exception:
-                next_run_str = "Invalid cron"
+                pass
 
-            all_tasks.append(
-                {
-                    "name": t.name,
-                    "cron": t.cron,
-                    "active": t.active,
-                    "next_run": next_run_str,
-                    "prompt": t.prompt,
-                    "command": t.command,
-                    "shell": t.shell,
-                    "mode": t.mode,
-                    "concurrency_policy": t.concurrency_policy,
-                    "timeout_minutes": t.timeout_minutes,
-                    "allowed_hours": t.allowed_hours,
-                    "denied_hours": t.denied_hours,
-                    "suspended_until": t.suspended_until,
-                    "suspended_reason": t.suspended_reason,
-                    "is_suspended": suspension.is_suspended,
-                    "suspension_invalid": suspension.is_invalid,
-                    "suspension_summary": suspension.summary,
-                    "provider": t.provider
-                    or (t.ai.engine if (t.ai and t.ai.engine) else None),
-                    "provider_display": provider_display,
-                    "type_display": type_display,
-                    "project_path": str(proj_dir),
-                    "project_name": proj_dir.name,
-                    "file": str(toml_path),
-                    "task_timezone": str(task_tz),
-                    "compiled_state": compiled["state"],
-                    "compiled_path": compiled["path"],
-                    "compiled_needs_compile": compiled["needs_compile"],
-                }
-            )
+        task_now = datetime.now(task_tz)
+        suspension = get_suspension_status(
+            t,
+            now=task_now,
+            tz_name=task_tz_name,
+        )
+        next_run_str = ""
+        try:
+            itr = croniter(t.cron, task_now)
+            next_dt = itr.get_next(datetime)
+            # Return ISO format for frontend to parse in browser timezone
+            next_run_str = next_dt.isoformat()
+        except Exception:
+            next_run_str = "Invalid cron"
+
+        all_tasks.append(
+            {
+                "name": t.name,
+                "cron": t.cron,
+                "active": t.active,
+                "next_run": next_run_str,
+                "prompt": t.prompt,
+                "command": t.command,
+                "shell": t.shell,
+                "mode": t.mode,
+                "concurrency_policy": t.concurrency_policy,
+                "timeout_minutes": t.timeout_minutes,
+                "allowed_hours": t.allowed_hours,
+                "denied_hours": t.denied_hours,
+                "suspended_until": t.suspended_until,
+                "suspended_reason": t.suspended_reason,
+                "is_suspended": suspension.is_suspended,
+                "suspension_invalid": suspension.is_invalid,
+                "suspension_summary": suspension.summary,
+                "provider": t.provider
+                or (t.ai.engine if (t.ai and t.ai.engine) else None),
+                "provider_display": provider_display,
+                "type_display": type_display,
+                "project_path": str(proj_dir),
+                "project_name": proj_dir.name,
+                "file": str(toml_path),
+                "task_timezone": str(task_tz),
+                "compiled_state": compiled["state"],
+                "compiled_path": compiled["path"],
+                "compiled_needs_compile": compiled["needs_compile"],
+            }
+        )
 
     return {
         "default_ai_engine": config.default_ai_engine,

@@ -221,11 +221,11 @@ class SlackConnector(BaseConnector):
 
             config = get_global_config()
             agent = get_agent_for_connector(config, self.name, self._config_dict())
-            composed_system = build_full_system_prompt(config, agent)
+            composed_system = build_full_system_prompt(config, agent, project_dir=Path.cwd())
 
             if instructions := self.system_instructions():
                 composed_system += f"\n\n{instructions}"
-            working_dir = self.config.working_dir or agent.default_working_dir
+            working_dir = self.config.working_dir or agent.working_dir
             connector_meta = {
                 "connector": {
                     "name": self.name,

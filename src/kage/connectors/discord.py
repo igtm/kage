@@ -196,7 +196,7 @@ class DiscordConnector(BaseConnector):
         from ..agent import get_agent_for_connector, build_full_system_prompt
 
         agent = get_agent_for_connector(config, self.name, self._config_dict())
-        composed_system = build_full_system_prompt(config, agent)
+        composed_system = build_full_system_prompt(config, agent, project_dir=Path.cwd())
 
         if instructions := self.system_instructions():
             composed_system += f"\n\n{instructions}"
@@ -220,8 +220,8 @@ class DiscordConnector(BaseConnector):
         self._record_follow_up_message(
             agent.name, source_id, target_msg.get("timestamp"), content
         )
-        # working_dir: connector > agent.default_working_dir > None(cwd)
-        working_dir = self.config.working_dir or agent.default_working_dir
+        # working_dir: connector > agent.working_dir > None(cwd)
+        working_dir = self.config.working_dir or agent.working_dir
         reply_data = generate_logged_chat_reply(
             prompt_with_history,
             system_prompt=composed_system,

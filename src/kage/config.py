@@ -7,7 +7,6 @@ from typing import Literal, Optional
 
 KAGE_GLOBAL_DIR = Path.home() / ".kage"
 KAGE_CONFIG_PATH = KAGE_GLOBAL_DIR / "config.toml"
-KAGE_PROJECTS_LIST = KAGE_GLOBAL_DIR / "projects.list"
 KAGE_DB_PATH = KAGE_GLOBAL_DIR / "kage.db"
 KAGE_LOGS_DIR = KAGE_GLOBAL_DIR / "logs"
 KAGE_AGENTS_DIR = KAGE_GLOBAL_DIR / "agents"
@@ -46,7 +45,7 @@ class AgentConfig(BaseModel):
 
     name: str
     system_prompt: Optional[str] = None
-    default_working_dir: Optional[str] = None
+    working_dir: Optional[str] = None
     extra_project_dirs: list[str] = []
     provider: Optional[str] = None
 
@@ -110,13 +109,6 @@ class GlobalConfig(BaseModel):
     log_level: str = "INFO"
     ui_port: int = 8484
     ui_host: str = "127.0.0.1"
-    cron_interval_minutes: int = 1  # cron/launchd の起動間隔（分単位）
-    darwin_launchd_interval_seconds: Optional[int] = (
-        None  # macOS launchd 専用: 秒単位の間隔
-    )
-    darwin_launchd_keep_alive: bool = (
-        False  # macOS launchd 専用: KeepAlive を有効にするか
-    )
     timezone: str = "UTC"  # cron式のタイムゾーン評価基準
     env_path: Optional[str] = None  # cron実行時に復元するPATH環境変数
     system_prompt: str = ""  # デフォルトのシステムプロンプト
@@ -207,6 +199,29 @@ def get_global_config(workspace_dir: Optional[Path] = None) -> GlobalConfig:
         return GlobalConfig(**merged)
     except Exception:
         return GlobalConfig()
+
+
+def get_project_connector_names(config: GlobalConfig, project_dir: Path) -> set[str]:
+    """Select connectors declared by the project or bound to its workspace."""
+    ws_config = _load_toml_file(project_dir / ".kage" / "config.toml")
+    ws_local = _load_toml_file(project_dir / ".kage" / "config.local.toml")
+    settings_by_name = _deep_merge(ws_config, ws_local).get("connectors")
+    names = set(settings_by_name) if isinstance(settings_by_name, dict) else set()
+    for name, settings in config.connectors.items():
+        if name in names:
+            continue
+        agent_name = settings.get("agent") or config.default_agent
+        agent = config.agents.get(agent_name) if isinstance(agent_name, str) else None
+        working_dir = (agent.working_dir if agent else None) or settings.get("working_dir")
+        if not isinstance(working_dir, str):
+            continue
+        try:
+            workspace = Path(working_dir).expanduser()
+            if workspace.is_absolute() and workspace.resolve() == project_dir:
+                names.add(name)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return names
 
 
 def get_system_prompt(workspace_dir: Optional[Path] = None) -> str:
@@ -425,8 +440,6 @@ def setup_global():
     """
     KAGE_GLOBAL_DIR.mkdir(parents=True, exist_ok=True)
     KAGE_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    if not KAGE_PROJECTS_LIST.exists():
-        KAGE_PROJECTS_LIST.touch()
 
 
 def setup_local(target_dir: Path = None):
@@ -499,13 +512,3 @@ We need to select the best free OCR model for extracting text from PDFs. Please 
 4. **Completion**: After the report is generated, mark all sub-tasks as 'done' to stop this task automatically.
 """
         sample_md_path.write_text(template, encoding="utf-8")
-
-    # Add to global projects list
-    if KAGE_PROJECTS_LIST.exists():
-        with open(KAGE_PROJECTS_LIST, "r", encoding="utf-8") as f:
-            projects = [line.strip() for line in f if line.strip()]
-
-        current_str = str(target_dir.absolute())
-        if current_str not in projects:
-            with open(KAGE_PROJECTS_LIST, "a", encoding="utf-8") as f:
-                f.write(f"{current_str}\n")

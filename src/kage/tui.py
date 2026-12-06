@@ -134,7 +134,6 @@ def _format_global_config(is_ja: bool) -> str:
         f"ui_port: {cfg.ui_port}",
         f"timezone: {cfg.timezone}",
         f"log_level: {cfg.log_level}",
-        f"cron_interval_minutes: {cfg.cron_interval_minutes}",
         f"run_retention_count: {cfg.run_retention_count}",
         f"default_agent: {cfg.default_agent}",
         f"{'コマンド' if is_ja else 'Commands'}: {', '.join(sorted(cfg.commands.keys())) or '-'}",
@@ -489,7 +488,7 @@ class KageTuiApp(App[None]):
         if not task:
             self._update_text_panel(
                 "#task-detail",
-                "No tasks registered."
+                "No tasks in this project."
                 if not self.is_ja
                 else "タスクは登録されていません。",
             )

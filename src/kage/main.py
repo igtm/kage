@@ -13,68 +13,84 @@ app = typer.Typer(
     add_completion=True,
 )
 
-isolation_app = typer.Typer(
-    help="Run a dedicated Linux agent with rootless Podman. "
-    "Set workspace in /etc/kage/isolation/<profile>.toml to mount a host directory at /workspace."
+container_app = typer.Typer(help="Build and manage the project's rootless Podman container.")
+app.add_typer(container_app, name="container")
+
+PROJECT_DIRECTORY = typer.Argument(
+    ..., exists=True, file_okay=False, resolve_path=True, help="Project directory"
 )
-app.add_typer(isolation_app, name="isolation")
 
 
-def _isolation_action(profile: str, action: str, args: list[str] | None = None) -> None:
-    from .isolation import IsolatedAgent, IsolationError
+PROJECT_REFERENCE = typer.Argument(
+    ..., file_okay=False, resolve_path=True, help="Project directory"
+)
 
+
+def _container_action(directory: Path, action: str, args: list[str] | None = None) -> None:
+    from .agent import assert_not_in_agent_run
+    from .container import ProjectContainer, ContainerError
+
+    assert_not_in_agent_run("manage a project container")
     try:
-        instance = IsolatedAgent(profile)
+        instance = ProjectContainer(directory)
         if action == "exec":
             if status := instance.run_kage(args or []):
                 raise typer.Exit(status)
-        elif action == "stop":
-            instance.stop()
+        elif action == "status":
+            typer.echo(instance.status())
         elif action == "start":
             instance.start()
+        elif action == "stop":
+            instance.stop()
+        elif action == "remove":
+            instance.remove()
         else:
-            typer.echo(instance.status())
-    except IsolationError as exc:
+            instance.build()
+    except ContainerError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
 
 
-@isolation_app.command("tick")
-def isolation_tick(profile: str):
-    """Run one kage cron tick inside the dedicated agent container."""
-    _isolation_action(profile, "exec", ["cron", "run"])
+@container_app.command("build")
+def container_build(directory: Path = PROJECT_DIRECTORY):
+    """Build the image configured by [container.build]."""
+    _container_action(directory, "build")
 
 
-@isolation_app.command("exec")
-def isolation_exec(
-    profile: str,
-    args: Annotated[
-        list[str], typer.Argument(help="Arguments passed to kage after --")
-    ],
+@container_app.command("exec")
+def container_exec(
+    directory: Path = PROJECT_DIRECTORY,
+    args: Annotated[Optional[list[str]], typer.Argument(help="kage arguments after --")] = None,
 ):
-    """Run a kage CLI command inside the dedicated agent container."""
-    _isolation_action(profile, "exec", args)
+    """Run a kage command inside the project container."""
+    _container_action(directory, "exec", args)
 
 
-@isolation_app.command("start")
-def isolation_start(profile: str):
-    """Start the dedicated agent container."""
-    _isolation_action(profile, "start")
+@container_app.command("start")
+def container_start(directory: Path = PROJECT_DIRECTORY):
+    """Start the project container."""
+    _container_action(directory, "start")
 
 
-@isolation_app.command("stop")
-def isolation_stop(profile: str):
-    """Stop the agent container and its running jobs."""
-    _isolation_action(profile, "stop")
+@container_app.command("stop")
+def container_stop(directory: Path = PROJECT_REFERENCE):
+    """Stop the project container and its realtime listeners."""
+    _container_action(directory, "stop")
 
 
-@isolation_app.command("status")
-def isolation_status(profile: str):
-    """Show the dedicated agent container status."""
-    _isolation_action(profile, "status")
+@container_app.command("remove")
+def container_remove(directory: Path = PROJECT_REFERENCE):
+    """Remove a stopped project container and retain its persistent data."""
+    _container_action(directory, "remove")
 
 
-cron_app = typer.Typer(help="OS-level scheduler (cron/launchd) management")
+@container_app.command("status")
+def container_status(directory: Path = PROJECT_REFERENCE):
+    """Show the project container status."""
+    _container_action(directory, "status")
+
+
+cron_app = typer.Typer(help="Manage one-minute project ticks in cron or launchd.")
 app.add_typer(cron_app, name="cron")
 
 task_app = typer.Typer(help="Manage kage tasks")
@@ -96,36 +112,6 @@ def _guard_task_command_for_project(project_path: Optional[str | Path]) -> None:
     p = Path(project_path).resolve() if project_path else Path.cwd().resolve()
     assert_task_command_allowed(config, p)
 
-
-def _guard_task_command_by_name(task_name: str | None) -> None:
-    """task 名から属する project を解決し agent 配下か検証。"""
-    if task_name is None:
-        return
-    from .config import KAGE_PROJECTS_LIST, get_global_config
-
-    config = get_global_config()
-    for line in (
-        KAGE_PROJECTS_LIST.read_text(encoding="utf-8").splitlines()
-        if KAGE_PROJECTS_LIST.exists()
-        else []
-    ):
-        proj = Path(line.strip())
-        if not proj.exists():
-            continue
-        tasks_dir = proj / ".kage" / "tasks"
-        if not tasks_dir.exists():
-            continue
-        # task 名でファイルを探索
-        candidates = list(tasks_dir.glob(f"{task_name}.*"))
-        if candidates:
-            from .agent import assert_task_command_allowed
-
-            assert_task_command_allowed(config, proj.resolve())
-            return
-
-
-project_app = typer.Typer(help="Manage registered projects")
-app.add_typer(project_app, name="project")
 
 connector_app = typer.Typer(
     help="Manage chat connectors (Discord, Slack, Telegram, etc.), including realtime chat, opt-in follow-ups, and attachments"
@@ -313,37 +299,14 @@ def _execution_result_message(result) -> str:
 
 def _task_completion_items(incomplete: str) -> list[CompletionItem]:
     from .parser import load_project_tasks
-    from .scheduler import get_projects
 
-    task_projects: dict[str, set[str]] = {}
-    needle = incomplete.lower()
-
-    try:
-        projects = get_projects()
-    except Exception:
-        return []
-
-    for proj_dir in projects:
-        try:
-            tasks = load_project_tasks(proj_dir)
-        except Exception:
-            continue
-        for _task_file, local_task in tasks:
-            task_name = local_task.task.name
-            if not task_name:
-                continue
-            if needle and needle not in task_name.lower():
-                continue
-            task_projects.setdefault(task_name, set()).add(str(proj_dir))
-
-    items: list[CompletionItem] = []
-    for task_name, project_paths in sorted(task_projects.items()):
-        if len(project_paths) == 1:
-            project_hint = _project_short_name(next(iter(project_paths)))
-        else:
-            project_hint = f"{len(project_paths)} projects"
-        items.append(CompletionItem(task_name, help=project_hint))
-    return items
+    project = Path.cwd()
+    names = {task.task.name for _, task in load_project_tasks(project)}
+    return [
+        CompletionItem(name, help=project.name)
+        for name in sorted(names)
+        if incomplete.lower() in name.lower()
+    ]
 
 
 def _run_id_completion_items(incomplete: str, limit: int = 50) -> list[CompletionItem]:
@@ -559,16 +522,21 @@ def _resolve_log_target(task_name: str | None, run_id: str | None, project: str 
 
 def _find_named_tasks(name: str, project: str | None = None):
     from .parser import load_project_tasks
-    from .scheduler import get_projects
 
-    matches = []
-    for proj_dir in get_projects():
-        if project and project not in str(proj_dir):
-            continue
-        for task_file, local_task in load_project_tasks(proj_dir):
-            if local_task.task.name == name:
-                matches.append((proj_dir, task_file, local_task.task))
-    return matches
+    directory = _task_project(project)
+    return [
+        (directory, task_file, local_task.task)
+        for task_file, local_task in load_project_tasks(directory)
+        if local_task.task.name == name
+    ]
+
+
+def _task_project(project: str | None = None) -> Path:
+    directory = Path(project).expanduser().resolve() if project else Path.cwd()
+    if not directory.is_dir():
+        raise typer.BadParameter(f"Project directory does not exist: {directory}")
+    _guard_task_command_for_project(directory)
+    return directory
 
 
 def _resolve_named_task(name: str, project: str | None = None):
@@ -577,11 +545,7 @@ def _resolve_named_task(name: str, project: str | None = None):
         typer.echo(f"Task '{name}' not found.")
         raise typer.Exit(1)
     if len(matches) > 1:
-        typer.echo(
-            f"Task '{name}' exists in multiple projects. Use --project with one of:"
-        )
-        for proj_dir, _task_file, _task in matches:
-            typer.echo(str(proj_dir))
+        typer.echo(f"Task '{name}' has multiple definitions in the selected project.")
         raise typer.Exit(1)
     return matches[0]
 
@@ -698,103 +662,21 @@ def _follow_all_logs(stream: str, project: str | None = None):
         time.sleep(0.5)
 
 
-@project_app.command("list")
-def project_list():
-    """List all registered projects."""
-    from .scheduler import get_projects
-    from .parser import load_project_tasks
-    from .config import KAGE_PROJECTS_LIST
-    from rich.console import Console
-    from rich.table import Table
-
-    console = Console()
-    projects = get_projects()
-
-    if not projects:
-        console.print("[yellow]No projects registered.[/yellow]")
-        console.print(
-            "Run [bold]kage init[/bold] in a project directory to register it."
-        )
-        console.print(f"List file: {KAGE_PROJECTS_LIST}")
-        return
-
-    table = Table(show_header=True, header_style="bold magenta")
-    table.add_column("Project Path", style="bold")
-    table.add_column("Tasks", justify="right")
-    table.add_column("Status")
-
-    for proj_dir in sorted(projects):
-        tasks = load_project_tasks(proj_dir)
-        task_count = len(tasks)
-        exists = proj_dir.exists()
-        status = "[green]✔ OK[/green]" if exists else "[red]✘ Directory not found[/red]"
-        table.add_row(str(proj_dir), str(task_count), status)
-
-    console.print(table)
-    console.print(f"[dim]Source: {KAGE_PROJECTS_LIST}[/dim]")
-
-
-@project_app.command("remove")
-def project_remove(
-    path: Optional[str] = typer.Argument(
-        None, help="Project path to unregister (defaults to current directory)"
-    ),
-):
-    """Unregister a project from kage."""
-    from .config import KAGE_PROJECTS_LIST
-    from .agent import assert_not_in_agent_run
-    from rich.console import Console
-    from pathlib import Path
-
-    assert_not_in_agent_run("remove a project")
-    console = Console()
-    if path:
-        target_path = Path(path).resolve()
-    else:
-        target_path = Path.cwd().resolve()
-    target = str(target_path)
-
-    if not KAGE_PROJECTS_LIST.exists():
-        console.print("[yellow]No projects registered.[/yellow]")
-        return
-
-    lines = KAGE_PROJECTS_LIST.read_text().splitlines()
-    new_lines = [
-        line
-        for line in lines
-        if line.strip() and str(Path(line.strip()).resolve()) != target
-    ]
-
-    if len(new_lines) == len([line for line in lines if line.strip()]):
-        console.print(f"[yellow]Project not found in registry: {target}[/yellow]")
-        return
-
-    KAGE_PROJECTS_LIST.write_text("\n".join(new_lines) + ("\n" if new_lines else ""))
-    console.print(f"[green]✔ Removed:[/green] {target}")
-
-
 @task_app.command("list")
 def task_list(
     project: Optional[str] = typer.Option(
-        None, "--project", "-p", help="Filter by project path"
+        None, "--project", "-p", help="Project directory (defaults to current directory)"
     ),
 ):
-    """List registered tasks with effective type and provider/command details."""
+    """List project tasks with effective type and provider/command details."""
     from .compiler import compiled_task_indicator
     from .config import get_global_config
-    from .scheduler import get_projects
     from .parser import load_project_tasks
     from rich.console import Console
     from rich.table import Table
 
     console = Console()
-    projects = get_projects()
-
-    if not projects:
-        console.print(
-            "[yellow]No projects registered. Run 'kage init' in a project directory.[/yellow]"
-        )
-        raise typer.Exit()
+    proj_dir = _task_project(project)
 
     table = Table(show_header=True, header_style="bold magenta")
     table.add_column("Project", style="dim")
@@ -806,46 +688,43 @@ def task_list(
     table.add_column("Provider/Command")
 
     found = False
-    for proj_dir in projects:
-        if project and project not in str(proj_dir):
-            continue
-        merged_cfg = get_global_config(workspace_dir=proj_dir)
-        tasks = load_project_tasks(proj_dir)
-        for toml_file, local_task in tasks:
-            t = local_task.task
-            compiled = compiled_task_indicator(t, toml_file)
-            if t.prompt:
-                task_type = _task_type_label(t, compiled["state"])
-                if compiled["state"] == "fresh":
-                    task_type = "Prompt ([green]Compiled[/green])"
-                elif compiled["state"] == "stale":
-                    task_type = "Prompt ([red]Compiled[/red])"
-                effective_provider, inherited = _effective_task_provider(t, merged_cfg)
-                provider_info = (
-                    f"{effective_provider} (Inherited)"
-                    if effective_provider and inherited
-                    else effective_provider
-                )
-            else:
-                task_type = _task_type_label(t)
-                provider_info = (t.command or "")[:40]
-            status = "[green]ON[/green]" if t.active else "[red]OFF[/red]"
-            from .suspension import get_suspension_status
+    merged_cfg = get_global_config(workspace_dir=proj_dir)
+    tasks = load_project_tasks(proj_dir)
+    for toml_file, local_task in tasks:
+        t = local_task.task
+        compiled = compiled_task_indicator(t, toml_file)
+        if t.prompt:
+            task_type = _task_type_label(t, compiled["state"])
+            if compiled["state"] == "fresh":
+                task_type = "Prompt ([green]Compiled[/green])"
+            elif compiled["state"] == "stale":
+                task_type = "Prompt ([red]Compiled[/red])"
+            effective_provider, inherited = _effective_task_provider(t, merged_cfg)
+            provider_info = (
+                f"{effective_provider} (Inherited)"
+                if effective_provider and inherited
+                else effective_provider
+            )
+        else:
+            task_type = _task_type_label(t)
+            provider_info = (t.command or "")[:40]
+        status = "[green]ON[/green]" if t.active else "[red]OFF[/red]"
+        from .suspension import get_suspension_status
 
-            suspension = get_suspension_status(
-                t,
-                tz_name=t.timezone or merged_cfg.timezone,
-            )
-            table.add_row(
-                _project_short_name(str(proj_dir)),
-                t.name,
-                status,
-                _suspension_table_value(suspension),
-                t.cron,
-                task_type,
-                provider_info or "-",
-            )
-            found = True
+        suspension = get_suspension_status(
+            t,
+            tz_name=t.timezone or merged_cfg.timezone,
+        )
+        table.add_row(
+            _project_short_name(str(proj_dir)),
+            t.name,
+            status,
+            _suspension_table_value(suspension),
+            t.cron,
+            task_type,
+            provider_info or "-",
+        )
+        found = True
 
     if not found:
         console.print("[yellow]No tasks found.[/yellow]")
@@ -941,30 +820,28 @@ We need to select the best free OCR model for extracting text from PDFs. Please 
 
 
 def _set_task_active_state(name: Optional[str], active: bool, all_tasks: bool = False):
-    from .scheduler import get_projects
     from .parser import load_project_tasks
     from .suspension import update_task_file_metadata
     from rich.console import Console
 
     console = Console()
-    projects = get_projects()
+    proj_dir = _task_project()
     found_any = False
 
-    for proj_dir in projects:
-        tasks = load_project_tasks(proj_dir)
-        for task_file, local_task in tasks:
-            t = local_task.task
-            if all_tasks or t.name == name:
-                found_any = True
-                update_task_file_metadata(
-                    task_file,
-                    task_name=t.name,
-                    updates={"active": active},
-                )
-                state_str = (
-                    "[green]ENABLED[/green]" if active else "[red]DISABLED[/red]"
-                )
-                console.print(f"{state_str}: {t.name} ({task_file})")
+    tasks = load_project_tasks(proj_dir)
+    for task_file, local_task in tasks:
+        t = local_task.task
+        if all_tasks or t.name == name:
+            found_any = True
+            update_task_file_metadata(
+                task_file,
+                task_name=t.name,
+                updates={"active": active},
+            )
+            state_str = (
+                "[green]ENABLED[/green]" if active else "[red]DISABLED[/red]"
+            )
+            console.print(f"{state_str}: {t.name} ({task_file})")
 
     if not found_any and not all_tasks:
         console.print(f"[red]Task '{name}' not found.[/red]")
@@ -1026,7 +903,7 @@ def task_suspend(
         help="Optional reason stored in task front matter",
     ),
     project: Optional[str] = typer.Option(
-        None, "--project", "-p", help="Project path substring for task lookup"
+        None, "--project", "-p", help="Project directory (defaults to current directory)"
     ),
 ):
     """Suspend a task until a deadline without changing its active state."""
@@ -1083,7 +960,7 @@ def task_resume(
         autocompletion=_complete_task_names,
     ),
     project: Optional[str] = typer.Option(
-        None, "--project", "-p", help="Project path substring for task lookup"
+        None, "--project", "-p", help="Project directory (defaults to current directory)"
     ),
 ):
     """Remove task suspension metadata without starting the task."""
@@ -1108,7 +985,7 @@ def task_show(
         autocompletion=_complete_task_names,
     ),
     project: Optional[str] = typer.Option(
-        None, "--project", "-p", help="Project path substring for task lookup"
+        None, "--project", "-p", help="Project directory (defaults to current directory)"
     ),
 ):
     """Show detailed task configuration, including compiled lock freshness and prompt hash."""
@@ -1191,7 +1068,7 @@ def task_run(
         autocompletion=_complete_task_names,
     ),
     project: Optional[str] = typer.Option(
-        None, "--project", "-p", help="Project path substring for task lookup"
+        None, "--project", "-p", help="Project directory (defaults to current directory)"
     ),
     force: bool = typer.Option(
         False,
@@ -1230,47 +1107,65 @@ def task_run(
 
 
 @cron_app.command("install")
-def cron_install():
-    """Register the scheduler loop in cron/launchd."""
-    daemon.install()
+def cron_install(
+    directory: Path = PROJECT_DIRECTORY,
+    container: bool = typer.Option(False, "--container", help="Run the tick in rootless Podman"),
+):
+    """Register one project with the system scheduler."""
+    daemon.install(directory, container=container)
 
 
 @cron_app.command("remove")
-def cron_remove():
-    """Unregister the scheduler loop from cron/launchd."""
-    daemon.remove()
+def cron_remove(directory: Path = PROJECT_REFERENCE):
+    """Unregister the project from the system scheduler."""
+    daemon.remove(directory)
 
 
 @cron_app.command("status")
-def cron_status():
-    """Check whether the scheduler loop is registered."""
-    daemon.status()
+def cron_status(directory: Path = PROJECT_REFERENCE):
+    """Check whether the project is scheduled."""
+    daemon.status(directory)
 
 
 @cron_app.command("start")
-def cron_start():
-    """Start/Enable background tasks."""
-    daemon.start()
+def cron_start(directory: Path = PROJECT_DIRECTORY):
+    """Enable the project's registered scheduler entry."""
+    daemon.start(directory)
 
 
 @cron_app.command("stop")
-def cron_stop():
-    """Stop/Disable background tasks."""
-    daemon.stop()
+def cron_stop(directory: Path = PROJECT_REFERENCE):
+    """Disable the project's registered scheduler entry."""
+    daemon.stop(directory)
 
 
 @cron_app.command("restart")
-def cron_restart():
-    """Restart background tasks."""
-    daemon.restart()
+def cron_restart(directory: Path = PROJECT_DIRECTORY):
+    """Re-enable the project's registered scheduler entry."""
+    daemon.restart(directory)
 
 
 @cron_app.command("run")
-def cron_run():
-    """Run scheduled tasks once. For isolated Linux agents, use kage isolation tick from cron."""
-    from .scheduler import run_all_scheduled_tasks
+def cron_run(directory: Path = PROJECT_DIRECTORY):
+    """Run one scheduler tick for the selected project."""
+    import os
 
-    run_all_scheduled_tasks()
+    from .agent import assert_not_in_agent_run
+    from .scheduler import run_scheduled_tasks
+
+    assert_not_in_agent_run("run the project scheduler")
+    previous_directory = Path.cwd()
+    os.chdir(directory)
+    try:
+        run_scheduled_tasks(directory)
+    finally:
+        os.chdir(previous_directory)
+
+
+@cron_app.command("run-in-container")
+def cron_run_in_container(directory: Path = PROJECT_DIRECTORY):
+    """Run one project tick in its persistent rootless Podman container."""
+    _container_action(directory, "exec", ["cron", "run", "/workspace"])
 
 
 @quest_app.command("new")
@@ -1483,7 +1378,6 @@ def onboard():
         typer.echo("Initializing kage onboard...")
 
     config_mod.setup_global()
-    daemon.install()
     db.init_db()
 
     if _is_ja():
@@ -1575,7 +1469,7 @@ def run(
         autocompletion=_complete_task_names,
     ),
     project: Optional[str] = typer.Option(
-        None, "--project", "-p", help="Project path substring for task lookup"
+        None, "--project", "-p", help="Project directory (defaults to current directory)"
     ),
     force: bool = typer.Option(
         False,
@@ -1595,7 +1489,7 @@ def compile(
         autocompletion=_complete_task_names,
     ),
     project: Optional[str] = typer.Option(
-        None, "--project", "-p", help="Project path substring for task lookup"
+        None, "--project", "-p", help="Project directory (defaults to current directory)"
     ),
 ):
     """Compile a prompt task into a .lock.sh override."""
@@ -1938,7 +1832,6 @@ def config_show(
     summary.add_row("ui_host", str(cfg.ui_host))
     summary.add_row("log_level", str(cfg.log_level))
     summary.add_row("timezone", str(cfg.timezone))
-    summary.add_row("cron_interval_minutes", str(cfg.cron_interval_minutes))
     summary.add_row("run_retention_count", str(cfg.run_retention_count))
     summary.add_row("env_path", str(cfg.env_path or "None"))
     console.print(summary)
@@ -1996,7 +1889,6 @@ def doctor():
         get_global_config,
         KAGE_GLOBAL_DIR,
         KAGE_CONFIG_PATH,
-        KAGE_PROJECTS_LIST,
         KAGE_DB_PATH,
         KAGE_LOGS_DIR,
     )
@@ -2012,12 +1904,6 @@ def doctor():
     t_not_found = "が見つかりません" if is_ja else "not found"
     t_only_default = (
         "ライブラリデフォルトのみが使用されます" if is_ja else "Using library defaults"
-    )
-    t_proj_reg = "プロジェクト登録済み" if is_ja else "projects registered"
-    t_run_init = (
-        "kage onboard / init を実行してください"
-        if is_ja
-        else "Run 'kage onboard' or 'kage init'"
     )
     t_ai_not_set = (
         "default_ai_engine が未設定" if is_ja else "default_ai_engine not set"
@@ -2113,7 +1999,7 @@ def doctor():
             "log_level",
             "ui_port",
             "ui_host",
-            "cron_interval_minutes",
+            "container",
             "timezone",
             "env_path",
             "commands",
@@ -2133,7 +2019,7 @@ def doctor():
             "log_level": (str,),
             "ui_port": (int,),
             "ui_host": (str,),
-            "cron_interval_minutes": (int,),
+            "container": (dict,),
             "timezone": (str,),
             "env_path": (str,),
             "system_prompt": (str,),
@@ -2556,13 +2442,12 @@ def doctor():
     except Exception as e:
         warn("install migrations", str(e))
 
-    # 4. Projects
-    if KAGE_PROJECTS_LIST.exists():
-        lines = KAGE_PROJECTS_LIST.read_text().splitlines()
-        count = len([line for line in lines if line.strip()])
-        ok("projects.list", f"{count} {t_proj_reg}")
+    # 4. Selected project
+    project_dir = Path.cwd()
+    if (project_dir / ".kage").is_dir():
+        ok("project", str(project_dir))
     else:
-        warn(f"projects.list {t_not_found}", t_run_init)
+        warn("project", "Run kage doctor from the project directory.")
 
     # 5. Engine
     cfg = get_global_config()
@@ -2679,7 +2564,7 @@ def doctor():
                     warn(
                         f"connectors.{c_name}",
                         f"{c_type.capitalize()} realtime mode configured but listener is not running;"
-                        " it will be started automatically by 'kage cron run'",
+                        " it will be started by the project scheduler",
                     )
             elif is_realtime:
                 warn(
@@ -2692,60 +2577,49 @@ def doctor():
             t_connector_artifacts_detail_empty,
         )
 
-    from .isolation import PROFILE_DIR, backend_problem
+    from .container import ContainerError, backend_problem, load_container_config, CONTAINER_WORKSPACE
 
-    if PROFILE_DIR.is_dir() and any(PROFILE_DIR.glob("*.toml")):
-        if problem := backend_problem():
-            warn("Agent isolation", problem)
-        else:
-            ok(
-                "Agent isolation",
-                "Linux and rootless Podman launcher available. Check profile and optional "
-                "workspace access as the dedicated user with kage isolation status <profile>.",
-            )
+    try:
+        if load_container_config(project_dir, required=False):
+            if project_dir == Path(CONTAINER_WORKSPACE) and Path("/run/.containerenv").exists():
+                ok("container", "Running inside the project workspace.")
+            elif problem := backend_problem():
+                warn("container", problem)
+            else:
+                ok("container", "Project configuration is valid. Run kage container status . as its Linux user.")
+    except ContainerError as exc:
+        fail("container", str(exc))
 
-    # 7. Validate config files and task files
     if KAGE_CONFIG_PATH.exists():
         _validate_config_file(KAGE_CONFIG_PATH, str(KAGE_CONFIG_PATH))
 
-    try:
-        from .compiler import compiled_task_indicator
-        from .scheduler import get_projects
-
-        projects = get_projects()
-    except Exception as e:
-        projects = []
-        warn("projects discovery", str(e))
+    from .compiler import compiled_task_indicator
 
     compiled_fresh = 0
     compiled_stale: list[str] = []
     compiled_none = 0
-    for proj_dir in sorted(projects):
-        ws_cfg = proj_dir / ".kage" / "config.toml"
-        if ws_cfg.exists():
-            _validate_config_file(ws_cfg, str(ws_cfg))
+    ws_cfg = project_dir / ".kage" / "config.toml"
+    if ws_cfg.exists():
+        _validate_config_file(ws_cfg, str(ws_cfg))
 
-        tasks_dir = proj_dir / ".kage" / "tasks"
-        if not tasks_dir.exists():
-            continue
+    tasks_dir = project_dir / ".kage" / "tasks"
+    merged_cfg = get_global_config(workspace_dir=project_dir)
+    for task_file in sorted(list(tasks_dir.glob("*.md"))):
+        _validate_task_file(task_file, merged_cfg)
+        try:
+            from .parser import parse_task_file
 
-        merged_cfg = get_global_config(workspace_dir=proj_dir)
-        for task_file in sorted(list(tasks_dir.glob("*.md"))):
-            _validate_task_file(task_file, merged_cfg)
-            try:
-                from .parser import parse_task_file
-
-                parsed = parse_task_file(task_file)
-            except Exception:
-                parsed = []
-            for _section, task_def in parsed:
-                compiled = compiled_task_indicator(task_def, task_file)
-                if compiled["state"] == "fresh":
-                    compiled_fresh += 1
-                elif compiled["state"] == "stale":
-                    compiled_stale.append(f"{task_def.name}@{proj_dir.name}")
-                elif compiled["state"] == "none":
-                    compiled_none += 1
+            parsed = parse_task_file(task_file)
+        except Exception:
+            parsed = []
+        for _section, task_def in parsed:
+            compiled = compiled_task_indicator(task_def, task_file)
+            if compiled["state"] == "fresh":
+                compiled_fresh += 1
+            elif compiled["state"] == "stale":
+                compiled_stale.append(f"{task_def.name}@{project_dir.name}")
+            elif compiled["state"] == "none":
+                compiled_none += 1
 
     if compiled_stale:
         warn(
@@ -2789,7 +2663,6 @@ def _agent_doctor_checks(console, ok, warn, fail, *, is_ja=False):
     from .agent import BUILTIN_AGENTS, RUN_ID_ENV_VAR, AGENT_NAME_ENV_VAR
     from .config import (
         KAGE_DB_PATH,
-        KAGE_PROJECTS_LIST,
         KAGE_CONFIG_PATH,
         get_global_config,
     )
@@ -2895,26 +2768,8 @@ def _agent_doctor_checks(console, ok, warn, fail, *, is_ja=False):
         except Exception:
             pass
 
-    # 6. project ごとの legacy memory dir 発見
-    legacy_count = 0
-    if KAGE_PROJECTS_LIST.exists():
-        try:
-            with open(KAGE_PROJECTS_LIST, "r", encoding="utf-8") as f:
-                lines = [ln.strip() for ln in f if ln.strip()]
-        except Exception:
-            lines = []
-        for ln in lines:
-            mem = Path(ln) / ".kage" / "memory"
-            if mem.exists() and mem.is_dir():
-                legacy_count += 1
-    if legacy_count:
-        lok(
-            "legacy memory dirs",
-            f"{legacy_count} legacy `.kage/memory/` dirs detected (migration 0004 archives them)",
-        )
-
     # 表示
-    title = "Agent / Isolation" if not is_ja else "Agent / 分離"
+    title = "Agent / Access" if not is_ja else "Agent / アクセス"
     table = Table(show_header=True, header_style="bold", box=None, padding=(0, 1))
     table.add_column("", width=2)
     table.add_column(f"{title}", style="bold")
@@ -3051,7 +2906,7 @@ agent = "kage"            # bind to an [agents.<name>] table to isolate context
 ```
 
 > **⚠️ Security**: `poll = true` or `realtime = true` allows anyone in the channel to interact with the AI, which has full access to your PC. Only enable one of them, and only in private/trusted channels. Task notifications (via `notify_connectors`) work even with both flags set to `false`.
-> **Realtime**: Run `kage connector realtime start` to start the long-lived WebSocket listener. The bot will show a typing indicator and reply immediately when a message arrives. If you have `kage cron run` installed in your crontab, realtime listeners are started/stopped automatically within one minute of changing the config.
+> **Realtime**: Run `kage connector realtime start` to start the long-lived WebSocket listener. The bot will show a typing indicator and reply immediately when a message arrives. If you have `kage cron run <dir>` installed in your crontab, realtime listeners are started/stopped automatically within one minute of changing the config.
 > **Artifacts**: Connector-aware runs export `KAGE_ARTIFACT_DIR` as a workspace-local staging directory (for example `.kage/tmp/connector-artifacts/<run_id>`). Incoming connector attachments are downloaded to `KAGE_ARTIFACT_DIR/incoming` for that run, and Discord, Slack, and Telegram upload every top-level file left in `KAGE_ARTIFACT_DIR` with the text reply or task notification, so leave only the intended final deliverables there and delete source Markdown/Marp/HTML, downloaded images, and other intermediate assets unless the user explicitly asked for them.
 > **Long-running requests**: From connector chat, use `kage dispatch --name <label> --prompt <instructions>` for detached one-off agent work. The child inherits the DB-anchored agent and uses a verified COMPLETE / CONTINUE / BLOCKED contract. Pending remote work continues in the same run for up to three provider turns; unresolved work is never reported as successful completion.
 """
@@ -3120,14 +2975,14 @@ system_prompt = "Optional additional instructions for this connector"
 agent = "kage"            # bind to an [agents.<name>] table to isolate context
 ```
 
-> **Realtime**: `kage cron run` starts the listener automatically, or run `kage connector realtime start my_telegram`. Use a dedicated bot token for each realtime connector and disable any webhook for that bot before switching to long polling.
+> **Realtime**: `kage cron run <dir>` starts the listener automatically, or run `kage connector realtime start my_telegram`. Use a dedicated bot token for each realtime connector and disable any webhook for that bot before switching to long polling.
 > **⚠️ Security**: `poll = true` or `realtime = true` allows anyone in the chat to interact with the AI, which has full access to your PC. Task notifications (via `notify_connectors`) work even with both chat modes disabled.
 > **Reply progress**: Telegram shows a typing indicator during generation. Private chats also show draft previews when the provider streams the reply.
 > **Conversation history**: Telegram replies use recent messages and delivered dispatch results from the same chat, topic and agent. Set `history_limit` to control the number of previous messages.
 > **Rich replies**: The Telegram system prompt uses `telegram-ui` blocks by default for substantive replies, such as tables for comparisons and buttons for choices. Mini App buttons open existing HTTPS web apps in private Bot chats. Reply buttons work in poll and realtime modes.
 > **Media and maps**: Image attachments are grouped into Telegram albums. Rich replies support maps, embedded files and photos or MP4 in a `collage` or `slideshow`.
 > **Widgets and checklists**: Private chats support self-contained HTML widgets. Set `business_connection_id` for native Business checklists. Private chats can otherwise use a checklist widget whose state stays on the device.
-> **Follow-up**: Set `[connectors.my_telegram.follow_up]` with `enabled = true` to opt this chat into proactive research based on recent conversations. Notices use the Telegram rich-reply prompt. Existing `kage cron run` ticks only dispatch due checks.
+> **Follow-up**: Set `[connectors.my_telegram.follow_up]` with `enabled = true` to opt this chat into proactive research based on recent conversations. Notices use the Telegram rich-reply prompt. Existing `kage cron run <dir>` ticks only dispatch due checks.
 > **Artifacts**: Connector-aware runs export `KAGE_ARTIFACT_DIR` as a workspace-local staging directory (for example `.kage/tmp/connector-artifacts/<run_id>`). Incoming connector attachments are downloaded to `KAGE_ARTIFACT_DIR/incoming` for that run, and Telegram uploads every top-level file left in `KAGE_ARTIFACT_DIR` with the text reply or task notification, so leave only the intended final deliverables there and delete source Markdown/Marp/HTML, downloaded images, and other intermediate assets unless the user explicitly asked for them.
 > **Long-running requests**: From connector chat, use `kage dispatch --name <label> --prompt <instructions>` for detached one-off agent work. The child inherits the DB-anchored agent and uses a verified COMPLETE / CONTINUE / BLOCKED contract. Pending remote work continues in the same run for up to three provider turns; unresolved work is never reported as successful completion.
 """
@@ -3575,7 +3430,7 @@ def agent_list():
         projects = 0
         if agent:
             projects = len(agent.extra_project_dirs) + (
-                1 if agent.default_working_dir else 0
+                1 if agent.working_dir else 0
             )
         table.add_row(
             name,
@@ -3617,9 +3472,9 @@ def agent_show(
         if agent.system_prompt:
             console.print("\n[bold]system_prompt:[/bold]")
             console.print(agent.system_prompt)
-        if agent.default_working_dir:
+        if agent.working_dir:
             console.print(
-                f"\n[bold]default_working_dir:[/bold] {agent.default_working_dir}"
+                f"\n[bold]working_dir:[/bold] {agent.working_dir}"
             )
         if agent.extra_project_dirs:
             console.print("\n[bold]extra_project_dirs:[/bold]")
@@ -3696,7 +3551,7 @@ def agent_create(
     if sp is not None:
         set_config_value(f"{key_prefix}.system_prompt", sp, scope=scope)
     if working_dir:
-        set_config_value(f"{key_prefix}.default_working_dir", working_dir, scope=scope)
+        set_config_value(f"{key_prefix}.working_dir", working_dir, scope=scope)
     if provider:
         set_config_value(f"{key_prefix}.provider", provider, scope=scope)
     for extra in extra_project_dir or []:
