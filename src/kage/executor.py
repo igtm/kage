@@ -603,7 +603,7 @@ def execute_task(
     from .agent import get_agent_for_project, build_full_system_prompt
 
     task_agent = get_agent_for_project(global_config, project_dir)
-    system_prompt = build_full_system_prompt(global_config, task_agent)
+    system_prompt = build_full_system_prompt(global_config, task_agent, project_dir=project_dir)
     execution_dir = _resolve_task_working_dir(project_dir, task, task_file)
 
     exec_id: str | None = None

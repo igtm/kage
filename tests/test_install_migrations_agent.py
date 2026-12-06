@@ -37,7 +37,7 @@ def migration_env(tmp_path, mocker):
     mocker.patch("kage.migrations.runner.KAGE_LOGS_DIR", logs_dir)
     mocker.patch("kage.migrations.runner.KAGE_GLOBAL_DIR", global_dir)
     mocker.patch("kage.config.KAGE_CONFIG_PATH", config_path)
-    mocker.patch("kage.config.KAGE_PROJECTS_LIST", projects_list)
+    mocker.patch("kage.config.KAGE_GLOBAL_DIR", global_dir)
     mocker.patch("kage.daemon.get_platform", return_value="linux")
     mocker.patch("kage.daemon.subprocess.check_output", return_value="")
     db_mod.init_db()

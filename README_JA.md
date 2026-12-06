@@ -66,6 +66,7 @@ npx skills add https://github.com/igtm/kage
 cd your-project
 kage init         # 現在のディレクトリに kage を初期化
 # .kage/tasks/*.md を編集してタスクを定義
+kage cron install .
 kage ui           # Webダッシュボードを開く
 ```
 
@@ -256,7 +257,7 @@ shell: "bash"
 | `kage quest show <id>` | questのノード・エッジを表示 |
 | `kage quest stop <id>` / `kage quest resume <id>` | questの一時停止/再開 |
 | `kage quest abort-node <node_id>` | 単一ノードを強制abort |
-| `kage onboard` | グローバルセットアップ |
+| `kage onboard` | ユーザーのディレクトリと DB の初期化 |
 | `kage init` | 現在のディレクトリに kage を初期化 |
 | `kage run <task>` | 特定 task を即時実行。停止中 task は `--force` で実行 |
 | `kage exec -p "<指示>"` | タスクファイルを作らず、現在のディレクトリで指示を1回実行 |
@@ -267,9 +268,11 @@ shell: "bash"
 | `kage runs stop <exec_id>` | 実行中の run を停止 |
 | `kage logs [<task>]` | task の最新 run の生ログ、または未指定時は全 task の結合ログを開く |
 | `kage logs --run <exec_id>` | 特定 run の生ログを開く |
-| `kage cron run` | scheduler ループを 1 回実行（cron / launchd 用） |
-| `kage cron install` | システムスケジューラーに登録 |
-| `kage cron status` | バックグラウンド実行状態の確認 |
+| `kage cron run <dir>` | scheduler ループを 1 回実行（cron / launchd 用） |
+| `kage cron install <dir>` | システムスケジューラーに登録 |
+| `kage cron run-in-container <dir>` | プロジェクトの rootless Podman コンテナ内で 1 回実行 |
+| `kage cron status <dir>` | バックグラウンド実行状態の確認 |
+| `kage container build <dir>` | プロジェクトが指定したイメージをビルド |
 | `kage task list` | 状態、実効 Type、Provider/Command 付きでタスク一覧を表示 |
 | `kage task show <name>` | 詳細設定、停止状態、prompt hash を表示 |
 | `kage task suspend <name> --for 2w` | `active` を変えずに future starts を一時停止 |
@@ -312,7 +315,7 @@ agent run 内では、`KAGE_RUN_ID` からDBで権威的に解決した agent �
 
 Telegram のリアルタイム受信では `poll = false` にし、そのコネクター専用の Bot トークンを使います。Bot の受信処理は一つに絞り、Webhook が登録されていれば解除してください。
 
-すでに crontab に `kage cron run` が登録されている場合、リアルタイムリスナーは自動的に管理されます。`realtime = true` に設定してから最大 1 分で起動し、`realtime = true` を外すと次の cron 実行時に停止します。手動で管理する場合は以下のコマンドを使います。
+すでに crontab に `kage cron run <dir>` が登録されている場合、リアルタイムリスナーは自動的に管理されます。`realtime = true` に設定してから最大 1 分で起動し、`realtime = true` を外すと次の cron 実行時に停止します。手動で管理する場合は以下のコマンドを使います。
 
 ```bash
 kage connector realtime start [name]   # デタッチで開始
@@ -355,11 +358,11 @@ Markdown の見出し・箇条書き・強調・リンク・コードを Telegra
 enabled = true
 ```
 
-有効化後に受信した会話を使います。最終ユーザー投稿から6時間空いてから、既存の `kage cron run` が期限に達した調査を実行します。間隔は前回の調査から1日、3日、7日、14日、30日と延び、以後は30日おきです。同じ話題が再び出れば初回の間隔に戻り、解決した話題は終了します。自発通知はコネクターあたり24時間で最大1通です。調査履歴は `kage runs` に記録されます。
+有効化後に受信した会話を使います。最終ユーザー投稿から6時間空いてから、既存の `kage cron run <dir>` が期限に達した調査を実行します。間隔は前回の調査から1日、3日、7日、14日、30日と延び、以後は30日おきです。同じ話題が再び出れば初回の間隔に戻り、解決した話題は終了します。自発通知はコネクターあたり24時間で最大1通です。調査履歴は `kage runs` に記録されます。
 
 ## Linux で agent を分離する
 
-専用 Linux ユーザーごとに rootless Podman コンテナを使い、OS cron から `kage isolation tick <profile>` を起動できます。HOME、設定、DB、プロバイダーの認証を agent ごとに分けられます。隔離プロファイルの `workspace` で、指定したホストディレクトリをコンテナの `/workspace` にマウントできます。設定と移行手順は [Linux での agent 分離](docs/linux-agent-isolation.md) を参照してください。
+プロジェクトの `.kage/config.toml` に `[container]` を置きます。`build = "."` でルートの `Dockerfile` を使うか、用意済みの `image` を指定できます。ビルドする場合は `kage container build .` を実行してから、`kage cron install . --container` でホストに毎分の実行を登録します。元のプロジェクトが `/workspace` にマウントされ、リアルタイムリスナーは常駐コンテナ内で動きます。agent ごとに OS の権限を分ける場合は専用の Linux ユーザーを割り当てます。[Linux コンテナの設定ガイド](docs/linux-agent-containers.md)
 
 ## Agents と マルチテナント分離
 
@@ -371,11 +374,11 @@ system_prompt = """
 あなたは公開用アシスタントです。簡潔丁寧に答えてください。
 プライベートプロジェクトや他 agent の内容には言及しないでください。
 """
-default_working_dir = "~/projects/public"
+working_dir = "~/projects/public"
 
 [agents.private]
 system_prompt = "ユーザーのプライベートアシスタント。簡潔に。"
-default_working_dir = "~/projects/private"
+working_dir = "~/projects/private"
 
 [connectors.discord_public]
 type = "discord"
@@ -413,11 +416,8 @@ kage memory search <query>                     # 本文の部分一致検索
 
 memory は task ごとではなく agent 単位、上書き式（最新 state のみ保持、`updated_at` を更新）、agent 実行中は `kage memory` 自体も自 agent 配下に scope されます。かつての task memory（`.kage/memory/<task>/YYYY-MM-DD.json` や `task.json`）は廃止され、install migration が旧 `system_prompt.md` を backup 差替え、旧 memory dir を退避します。
 
-### macOS launchd 独自設定
-macOS では `cron` の代わりに `launchd` が使用されます。`config.toml` で以下の独自設定が可能です：
-
-- `darwin_launchd_interval_seconds`: 起動間隔を秒単位で指定（最小 `15`）。
-- `darwin_launchd_keep_alive`: `true` に設定すると、プロセスを常駐させます。
+### macOS launchd
+macOS では、プロジェクトごとに launchd のジョブを登録して毎分起動します。
 
 `kage runs` は実行履歴ビューです。デフォルトでは `4時間前` のような相対日時付きテーブルで表示し、`--absolute-time` を付けると従来どおり詳細なローカル日時を表示します。`kage logs` は run ごとの raw output viewer で、生ログ本体は `stdout.log`, `stderr.log`, `events.jsonl` として保持されます。`kage logs <task>` は 1 task の最新 run を開き、引数なしの `kage logs` は全 task のログを時系列順に結合して表示します。追従表示は `--follow` または `-f` が使えます。
 

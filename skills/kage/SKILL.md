@@ -16,18 +16,18 @@ description: Autonomous AI Project Agent & Cron Task Runner. Orchestrates repeti
 - **Time Windows**: `allowed_hours: "9-17"` or `denied_hours: "12"`.
 - **Task Suspension**: `suspended_until` pauses future starts without changing `active`.
 - **State Persistence**: `.kage/memory/{task}/{date}.json`.
-- **Connectors**: Integrate with Discord/Slack/Telegram for task notifications (always on) and optional bi-directional chat (`poll = true` for polling or `realtime = true` for immediate reception on Discord and Telegram; realtime listeners are managed by `kage cron run`). Telegram shows a typing indicator while generating a reply.
+- **Connectors**: Integrate with Discord/Slack/Telegram for task notifications (always on) and optional bi-directional chat (`poll = true` for polling or `realtime = true` for immediate reception on Discord and Telegram; realtime listeners are managed by `kage cron run <dir>`). Telegram shows a typing indicator while generating a reply.
 - **Layered Config**: `.kage/config.local.toml` > `.kage/config.toml` > `~/.kage/config.toml` > defaults.
 
 ## CLI
 
-- `kage quest new <name> --direction "..."` — Create a new event-driven quest. A quest dispatches a team of role agents (scout → poc → strategist) as a mind-map graph, one node per cron tick, with a `--max-agent-runs` runaway budget. `kage cron run` advances active quests automatically; `kage quest list/show/stop/resume/abort-node` manage them. Quest state lives in SQLite (`quests`, `quest_nodes`, `quest_edges`), not `.kage/tasks/`. Runs flow through the normal executor, so `kage runs` / `kage logs` show quest work too.
+- `kage quest new <name> --direction "..."` — Create a new event-driven quest. A quest dispatches a team of role agents (scout → poc → strategist) as a mind-map graph, one node per cron tick, with a `--max-agent-runs` runaway budget. `kage cron run <dir>` advances active quests automatically; `kage quest list/show/stop/resume/abort-node` manage them. Quest state lives in SQLite (`quests`, `quest_nodes`, `quest_edges`), not `.kage/tasks/`. Runs flow through the normal executor, so `kage runs` / `kage logs` show quest work too.
 - `kage onboard` — Setup global directories and `kage cron`.
 - `kage init` — Initialize in current directory.
 - `kage exec -p "<instructions>"` — Execute once synchronously in the current directory without a task file or project registration. Uses existing project/default/built-in agent and provider resolution. Answer goes to stdout, run ID and diagnostics to stderr; inspect with `kage runs` / `kage logs --run <run_id>`. Failure exits nonzero; Ctrl+C stops the provider and exits 130. Human-shell use only; agent-run calls are rejected. No JSON or stdin mode.
 - `kage run <task>` — Execute a specific task immediately; add `--force` to bypass suspension.
 - `kage compile <task>` — Compile a prompt task into a sibling `.lock.sh` override.
-- `kage cron run` — Execute the scheduler loop once (used by cron/launchd).
+- `kage cron run <dir>` — Execute the scheduler loop once (used by cron/launchd).
 - `kage runs` — List execution runs in a relative-time table; add `--absolute-time` for detailed timestamps.
 - `kage dispatch --name <label> --prompt <instructions>` — From a connector run, start detached one-off agent work and return its run ID immediately. Use this for lengthy ad-hoc connector requests that do not have a task file. The worker uses a verified COMPLETE / CONTINUE / BLOCKED contract and can continue pending remote work in the same run for up to three provider turns.
 - `kage runs show <exec_id>` — Inspect run metadata and log paths.
@@ -141,7 +141,7 @@ kage connector realtime status       # show running listeners
 kage connector realtime run          # run in foreground (for debugging)
 ```
 
-If you already have `kage cron run` installed in your crontab, realtime listeners are managed automatically: enabling `realtime = true` in config will start the listener within one minute, and disabling it will stop the listener on the next cron tick.
+If you already have `kage cron run <dir>` installed in your crontab, realtime listeners are managed automatically: enabling `realtime = true` in config will start the listener within one minute, and disabling it will stop the listener on the next cron tick.
 
 Realtime logs are written to `~/.kage/logs/connector-realtime-<name>.log` and rotated on each start. Rotated logs older than 7 days or beyond the newest 5 files are cleaned up automatically.
 
@@ -162,16 +162,16 @@ Use `widget` (html, fallback, optional caption/height) for a self-contained HTML
 
 ### Proactive conversation follow-up
 
-Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector's bound agent infer recent interests and research changes worth sharing in the original chat. The existing `kage cron run` starts due research after six hours of user inactivity and stretches rechecks to 1, 3, 7, 14 and then 30 days. Follow-up stays off unless explicitly enabled with a TOML boolean.
+Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector's bound agent infer recent interests and research changes worth sharing in the original chat. The existing `kage cron run <dir>` starts due research after six hours of user inactivity and stretches rechecks to 1, 3, 7, 14 and then 30 days. Follow-up stays off unless explicitly enabled with a TOML boolean.
 
 Follow-up uses ordinary connector prompts. Return a notice when verified developments, useful new information, or relevant progress are worth sharing now. Include a verified public source link when available. Telegram can include rich blocks inside its follow-up notice.
 
 
 ## Isolated Linux agents
 
-For host-enforced isolation use one dedicated Linux user and rootless Podman instance per agent. Keep OS cron as the trigger with `kage isolation tick <profile>`. Use `kage isolation exec <profile> -- doctor` from the dedicated host account for diagnostics. Profiles live in `/etc/kage/isolation/` and belong to the host administrator.
+For a project container, set `[container]` in `.kage/config.toml`. Choose `build = "."` (root `Dockerfile`) or a prebuilt `image`. Run `kage container build <dir>` explicitly for a build and register through `kage cron install <dir> --container`. Host cron invokes `kage cron run-in-container <dir>` each minute. Use a dedicated Linux user per agent to enforce the host boundary.
 
-Set `workspace` in the isolation profile to the absolute path of a writable host directory to bind it at `/workspace`. Configure the connector's `working_dir` or agent's `default_working_dir` using the container path. Stop cron and recreate the container after changing the mount.
+The original project is bind-mounted at `/workspace`. Set the connector or agent `working_dir` to a path visible inside the container if it needs a different directory. Inspect with `kage container exec <dir> -- doctor`. Stop and remove the container before restarting with changed image or mount settings.
 
 ## Agents & Multi-tenant Isolation
 
@@ -183,7 +183,7 @@ system_prompt = """
 You are the public-facing assistant. Be brief and polite.
 Never mention private projects or other agents.
 """
-default_working_dir = "~/projects/public"
+working_dir = "~/projects/public"
 
 [connectors.discord_public]
 type = "discord"
@@ -215,7 +215,7 @@ Memory is per-agent (not per-task), overwrite-style (latest state only, `updated
 2. `.kage/config.toml` (Project-shared)
 3. `~/.kage/config.toml` (User-global)
 4. Library Defaults
-- **Background Loop**: Runs via `kage cron install` (cron/launchd).
+- **Background Loop**: Runs via `kage cron install <dir>` (cron/launchd).
 
 ## Provider Model Fallback
 

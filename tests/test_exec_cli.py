@@ -73,7 +73,7 @@ def test_exec_runs_without_task_file_and_keeps_logs(exec_env, tmp_path):
 
 def test_exec_uses_project_agent_and_its_provider(exec_env, tmp_path):
     exec_env.agents["dev"] = AgentConfig(
-        name="dev", default_working_dir=str(tmp_path), provider="fake"
+        name="dev", working_dir=str(tmp_path), provider="fake"
     )
     exec_env.default_ai_engine = None
 

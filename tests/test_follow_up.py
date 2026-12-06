@@ -39,7 +39,7 @@ def setup_follow_up(tmp_path, monkeypatch):
     monkeypatch.setattr(follow_up, "KAGE_DB_PATH", tmp_path / "kage.db")
     monkeypatch.setattr(follow_up.time, "time", lambda: now[0])
     monkeypatch.setattr(follow_up, "get_global_config", lambda: config)
-    monkeypatch.setattr(follow_up, "build_full_system_prompt", lambda *_: "")
+    monkeypatch.setattr(follow_up, "build_full_system_prompt", lambda *_, **__: "")
     generate = MagicMock()
     monkeypatch.setattr(follow_up, "generate_logged_chat_reply", generate)
     send = MagicMock(return_value=ConnectorDelivery(posted_message_id="4"))
@@ -353,24 +353,23 @@ def test_telegram_poll_records_new_user_post_before_reply(
     assert read_state(connector).turns[-1].reply == "候補Aは軽いようです"
 
 
-def test_cron_invokes_follow_up_after_connector_poll(monkeypatch):
+def test_cron_invokes_follow_up_after_connector_poll(monkeypatch, tmp_path):
     from kage import scheduler
 
     order = []
-    monkeypatch.setattr(scheduler, "get_projects", lambda: [])
-    monkeypatch.setattr(scheduler, "get_global_config", GlobalConfig)
+    monkeypatch.setattr(scheduler, "get_global_config", lambda **_: GlobalConfig())
     monkeypatch.setattr(
-        "kage.connectors.runner.run_connectors", lambda: order.append("poll")
+        "kage.connectors.runner.run_connectors", lambda project: order.append(("poll", project))
     )
     monkeypatch.setattr(
-        "kage.connectors.realtime_manager.manage_realtime_processes", lambda: None
+        "kage.connectors.realtime_manager.manage_realtime_processes", lambda _: None
     )
-    monkeypatch.setattr("kage.quest.tick", lambda: None)
-    monkeypatch.setattr(follow_up, "tick", lambda: order.append("follow_up"))
+    monkeypatch.setattr("kage.quest.tick", lambda **_: None)
+    monkeypatch.setattr(follow_up, "tick", lambda project: order.append(("follow_up", project)))
 
-    scheduler.run_all_scheduled_tasks()
+    scheduler.run_scheduled_tasks(tmp_path)
 
-    assert order == ["poll", "follow_up"]
+    assert order == [("poll", tmp_path), ("follow_up", tmp_path)]
 
 
 def test_follow_up_provider_cannot_bypass_scheduler_delivery(tmp_path, monkeypatch):

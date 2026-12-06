@@ -130,13 +130,13 @@ Create a report
     assert "```" not in content
 
 
-def test_compile_cli_resolves_named_prompt_task(tmp_path: Path, mocker):
+def test_compile_cli_resolves_named_prompt_task(tmp_path: Path, mocker, monkeypatch):
     project_dir = tmp_path / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.md"
     task_file.parent.mkdir(parents=True)
     task = TaskDef(name="Nightly", cron="* * * * *", prompt="Create a report")
 
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
     mocker.patch(
         "kage.parser.load_project_tasks",
         return_value=[(task_file, SimpleNamespace(task=task))],

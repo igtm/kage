@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from pathlib import Path
 
 from .agent import (
     AGENT_NAME_ENV_VAR,
@@ -326,7 +327,7 @@ def run_dispatch_worker(child_run_id: str) -> None:
         os.environ[RUN_ID_ENV_VAR] = child_run_id
         os.environ[AGENT_NAME_ENV_VAR] = child_agent
         worker_system_prompt = (
-            f"{build_full_system_prompt(config, agent)}\n\n"
+            f"{build_full_system_prompt(config, agent, project_dir=Path(child_run.project_path))}\n\n"
             "[Dispatch Worker Instructions]\n"
             "You are already running as a detached one-off dispatch. Perform the "
             "requested work directly. Do not call `kage dispatch` again for this "

@@ -8,6 +8,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -368,7 +369,7 @@ def _research(
         ensure_ascii=False,
     )
     system_prompt = [
-        build_full_system_prompt(config, agent),
+        build_full_system_prompt(config, agent, project_dir=Path.cwd()),
         connector.system_instructions(),
         RESEARCH_INSTRUCTIONS,
     ]
@@ -381,7 +382,7 @@ def _research(
             system_prompt="\n\n".join(
                 part.strip() for part in system_prompt if part.strip()
             ),
-            working_dir=connector.config.working_dir or agent.default_working_dir,
+            working_dir=connector.config.working_dir or agent.working_dir,
             run_name=f"follow-up:{connector.name}",
             execution_kind="follow_up",
             agent_name=agent.name,
@@ -454,13 +455,16 @@ def _research(
         write_run_metadata(run_id, {"follow_up": {**details, "outcome": outcome}})
 
 
-def tick() -> None:
+def tick(project_dir: Path | None = None) -> None:
     """Run at most one due conversation review per OS scheduler invocation."""
-    config = get_global_config()
+    from .config import get_project_connector_names
+
+    config = get_global_config(workspace_dir=project_dir) if project_dir else get_global_config()
+    names = get_project_connector_names(config, project_dir) if project_dir else config.connectors
     enabled = [
         (name, settings)
         for name, settings in config.connectors.items()
-        if follow_up_enabled(settings.get("follow_up"))
+        if name in names and follow_up_enabled(settings.get("follow_up"))
     ]
     if not enabled:
         return

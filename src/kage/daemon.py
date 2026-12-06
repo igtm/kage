@@ -1,10 +1,13 @@
+import hashlib
+import plistlib
+import shlex
 import subprocess
 import shutil
 import typer
 import sys
 import os
-import re
 from pathlib import Path
+from contextlib import contextmanager
 
 
 def get_platform():
@@ -15,32 +18,18 @@ def get_kage_path():
     return shutil.which("kage") or "kage"
 
 
-SCHEDULER_COMMAND = ("cron", "run")
-LEGACY_SCHEDULER_COMMAND = ("run",)
-LEGACY_SCHEDULER_PATTERN = re.compile(
-    r"(?P<exe>(?:\"[^\"]*kage\"|'[^']*kage'|\S*kage))\s+run\b"
-)
-
-
-def _scheduler_command_for_path(kage_path: str) -> str:
-    return f"{kage_path} {' '.join(SCHEDULER_COMMAND)}"
-
-
-def _line_has_scheduler_entry(line: str) -> bool:
-    return "kage run" in line or "kage cron run" in line
-
-
-def _line_has_legacy_scheduler_entry(line: str) -> bool:
-    return "kage cron run" not in line and "kage run" in line
-
-
 def _read_linux_crontab() -> str:
     try:
         return subprocess.check_output(
-            ["crontab", "-l"], text=True, stderr=subprocess.DEVNULL
+            ["crontab", "-l"],
+            text=True,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "LC_ALL": "C"},
         )
-    except subprocess.CalledProcessError:
-        return ""
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1 and (exc.stderr or "").startswith("no crontab for "):
+            return ""
+        raise OSError(exc.stderr or "Could not read the user crontab.") from exc
 
 
 def _write_linux_crontab(content: str) -> bool:
@@ -49,427 +38,159 @@ def _write_linux_crontab(content: str) -> bool:
     return proc.returncode == 0
 
 
-def _rewrite_scheduler_line(line: str) -> str:
-    if not _line_has_legacy_scheduler_entry(line):
-        return line
-    return LEGACY_SCHEDULER_PATTERN.sub(r"\g<exe> cron run", line, count=1)
-
-
-def _linux_scheduler_needs_migration() -> bool:
-    return any(
-        _line_has_legacy_scheduler_entry(line)
-        for line in _read_linux_crontab().splitlines()
-    )
-
-
-def migrate_scheduler_command_if_needed() -> dict:
-    platform = get_platform()
-    if platform.startswith("linux"):
-        current_cron = _read_linux_crontab()
-        if not current_cron:
-            return {"updated": False, "platform": "linux"}
-        lines = current_cron.splitlines()
-        if not any(_line_has_legacy_scheduler_entry(line) for line in lines):
-            return {"updated": False, "platform": "linux"}
-        new_cron = "\n".join(_rewrite_scheduler_line(line) for line in lines) + "\n"
-        if not _write_linux_crontab(new_cron):
-            raise RuntimeError("Failed to update crontab")
-        return {"updated": True, "platform": "linux"}
-
-    if platform == "darwin":
-        if not LAUNCHD_PLIST_PATH.exists():
-            return {"updated": False, "platform": "darwin"}
-        plist_content = LAUNCHD_PLIST_PATH.read_text(encoding="utf-8")
-        if "<string>cron</string>" in plist_content:
-            return {"updated": False, "platform": "darwin"}
-        _setup_macos_launchd()
-        return {"updated": True, "platform": "darwin"}
-
-    return {"updated": False, "platform": platform}
-
-
-# --- Linux (cron) Implementation ---
-
-
-def _setup_linux_cron():
-    """Add kage cron run to crontab with configurable interval."""
-    from .config import get_global_config
-
-    cfg = get_global_config()
-    interval = max(1, cfg.cron_interval_minutes)
-
-    # cron式を間隔から生成
-    if interval == 1:
-        cron_expr = "* * * * *"
-    else:
-        cron_expr = f"*/{interval} * * * *"
-
-    current_cron = _read_linux_crontab()
-    if current_cron and any(
-        _line_has_legacy_scheduler_entry(line) for line in current_cron.splitlines()
-    ):
-        new_cron = (
-            "\n".join(
-                _rewrite_scheduler_line(line) for line in current_cron.splitlines()
-            )
-            + "\n"
-        )
-        if _write_linux_crontab(new_cron):
-            typer.echo("Updated existing kage crontab entry to use 'kage cron run'.")
-        else:
-            typer.echo("Failed to update crontab.")
-        return
-
-    if current_cron and any(
-        _line_has_scheduler_entry(line) for line in current_cron.splitlines()
-    ):
-        typer.echo("Crontab already has a kage entry.")
-        return
-
-    kage_path = get_kage_path()
-    log_file = Path.home() / ".kage" / "cron.log"
-    kage_dir = os.path.dirname(kage_path)
-    # Ensure cron's PATH includes the directory containing the kage executable,
-    # so that spawned subprocesses and task commands can find it.
-    path_prefix = f'PATH="$PATH:{kage_dir}" '
-    new_job = f"{cron_expr} {path_prefix}{_scheduler_command_for_path(kage_path)} >> {log_file} 2>&1\n"
-
-    new_cron = current_cron
-    if current_cron and not current_cron.endswith("\n"):
-        new_cron += "\n"
-    new_cron += new_job
-
-    try:
-        if _write_linux_crontab(new_cron):
-            typer.echo(f"Successfully added kage to crontab (every {interval} min).")
-        else:
-            typer.echo("Failed to update crontab.")
-    except Exception as e:
-        typer.echo(f"Failed to update crontab: {e}")
-
-
-def _remove_linux_cron():
-    current_cron = _read_linux_crontab()
-    if not current_cron:
-        typer.echo("No crontab found.")
-        return
-
-    lines = current_cron.splitlines()
-    new_lines = [line for line in lines if not _line_has_scheduler_entry(line)]
-
-    if len(lines) == len(new_lines):
-        typer.echo("No kage entry found in crontab.")
-        return
-
-    new_cron = "\n".join(new_lines) + ("\n" if new_lines else "")
-
-    try:
-        if not new_lines:
-            subprocess.run(["crontab", "-r"])
-        else:
-            _write_linux_crontab(new_cron)
-        typer.echo("Successfully removed kage from crontab.")
-    except Exception as e:
-        typer.echo(f"Failed to update crontab: {e}")
-
-
-def _stop_linux_cron():
-    """Disable kage entry by commenting it out."""
-    current_cron = _read_linux_crontab()
-    if not current_cron:
-        typer.echo("No crontab found.")
-        return
-
-    lines = current_cron.splitlines()
-    new_lines = []
-    found = False
-    for line in lines:
-        if _line_has_scheduler_entry(line) and not line.strip().startswith("#"):
-            new_lines.append(f"# {line}")
-            found = True
-        else:
-            new_lines.append(line)
-
-    if not found:
-        typer.echo("kage is already stopped or not installed.")
-        return
-
-    new_cron = "\n".join(new_lines) + "\n"
-    _write_linux_crontab(new_cron)
-    typer.echo("kage background tasks stopped (commented out in crontab).")
-
-
-def _start_linux_cron():
-    """Enable kage entry by uncommenting it."""
-    current_cron = _read_linux_crontab()
-    if not current_cron:
-        typer.echo("No crontab found.")
-        return
-
-    lines = current_cron.splitlines()
-    new_lines = []
-    found = False
-    for line in lines:
-        if _line_has_scheduler_entry(line) and line.strip().startswith("#"):
-            new_lines.append(line.replace("#", "", 1).strip())
-            found = True
-        else:
-            new_lines.append(line)
-
-    if not found:
-        if any(_line_has_scheduler_entry(line) for line in lines):
-            typer.echo("kage is already started.")
-        else:
-            typer.echo("kage is not installed in crontab. Use install first.")
-        return
-
-    new_cron = "\n".join(new_lines) + "\n"
-    _write_linux_crontab(new_cron)
-    typer.echo("kage background tasks started (uncommented in crontab).")
-
-
-# --- macOS (launchd) Implementation ---
-
-LAUNCHD_PLIST_ID = "com.user.kage"
-LAUNCHD_PLIST_PATH = (
-    Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_PLIST_ID}.plist"
-)
-
-
-def _launchd_domain() -> str:
-    return f"gui/{os.getuid()}"
-
-
-def _launchd_label() -> str:
-    return f"{_launchd_domain()}/{LAUNCHD_PLIST_ID}"
-
-
-def _bootout_macos_launchd():
-    """Unload launchd agent if loaded. Ignore errors."""
-    subprocess.run(
-        ["launchctl", "bootout", _launchd_label()],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    subprocess.run(
-        ["launchctl", "bootout", _launchd_domain(), str(LAUNCHD_PLIST_PATH)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    # Fallback for older launchctl behavior.
-    subprocess.run(
-        ["launchctl", "unload", str(LAUNCHD_PLIST_PATH)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
-def _setup_macos_launchd():
-    """Create a launchd plist to run kage at a configurable interval."""
-    from .config import get_global_config
-
-    cfg = get_global_config()
-
-    # Use macOS specific interval (seconds) if provided, otherwise fallback to minutes-based conversion
-    if cfg.darwin_launchd_interval_seconds is not None:
-        # Safety: Must be at least 15 seconds
-        interval_seconds = max(15, cfg.darwin_launchd_interval_seconds)
-    else:
-        interval_seconds = max(60, cfg.cron_interval_minutes * 60)
-
-    keep_alive = cfg.darwin_launchd_keep_alive
-
-    kage_path = get_kage_path()
-    log_file = Path.home() / ".kage" / "launchd.log"
-
-    env_block = ""
-    if cfg.env_path:
-        env_block = f"""
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>{cfg.env_path}</string>
-    </dict>"""
-
-    plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{LAUNCHD_PLIST_ID}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{kage_path}</string>
-        <string>cron</string>
-        <string>run</string>
-    </array>
-    <key>StartInterval</key>
-    <integer>{interval_seconds}</integer>
-    <key>KeepAlive</key>
-    <{"true" if keep_alive else "false"}/>
-    <key>StandardOutPath</key>
-    <string>{log_file}</string>
-    <key>StandardErrorPath</key>
-    <string>{log_file}</string>{env_block}
-</dict>
-</plist>
-"""
-
-    LAUNCHD_PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    LAUNCHD_PLIST_PATH.write_text(plist_content)
-
-    try:
-        _bootout_macos_launchd()
-        subprocess.run(
-            ["launchctl", "bootstrap", _launchd_domain(), str(LAUNCHD_PLIST_PATH)],
-            check=True,
-        )
-        subprocess.run(["launchctl", "kickstart", "-k", _launchd_label()], check=True)
-        typer.echo(
-            f"Successfully registered kage to launchd (every {cfg.cron_interval_minutes} min). Agent ID: {LAUNCHD_PLIST_ID}"
-        )
-    except Exception as e:
-        typer.echo(f"Failed to register launchd agent: {e}")
-
-
-def _remove_macos_launchd():
-    if not LAUNCHD_PLIST_PATH.exists():
-        typer.echo("No launchd agent found for kage.")
-        return
-
-    try:
-        _bootout_macos_launchd()
-        LAUNCHD_PLIST_PATH.unlink()
-        typer.echo("Successfully removed kage from launchd.")
-    except Exception as e:
-        typer.echo(f"Failed to remove launchctl agent: {e}")
-
-
-def _start_macos_launchd():
-    if not LAUNCHD_PLIST_PATH.exists():
-        typer.echo("kage launchd agent is not installed. Use install first.")
-        return
-    try:
-        # bootstrap may fail when already loaded, so ignore and always kickstart.
-        subprocess.run(
-            ["launchctl", "bootstrap", _launchd_domain(), str(LAUNCHD_PLIST_PATH)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.run(["launchctl", "kickstart", "-k", _launchd_label()], check=True)
-        typer.echo("kage background tasks started (launchctl loaded).")
-    except Exception as e:
-        typer.echo(f"Failed to start launchctl agent: {e}")
-
-
-def _stop_macos_launchd():
-    if not LAUNCHD_PLIST_PATH.exists():
-        typer.echo("kage launchd agent is not installed.")
-        return
-    try:
-        result = subprocess.run(
-            ["launchctl", "bootout", _launchd_label()],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if result.returncode != 0:
-            subprocess.run(
-                ["launchctl", "bootout", _launchd_domain(), str(LAUNCHD_PLIST_PATH)],
-                check=True,
-            )
-        typer.echo("kage background tasks stopped (launchctl unloaded).")
-    except Exception as e:
-        typer.echo(f"Failed to stop launchctl agent: {e}")
-
-
-# --- Public API ---
-
-
-def install():
-    typer.echo("Installing kage cron (system scheduler)...")
-
-    # PATHを保存して、cron実行時に復元できるようにする
-    from .config import set_config_value
-
-    current_path = os.environ.get("PATH", "")
-    if current_path:
-        set_config_value("env_path", current_path, is_global=True)
-        typer.echo("Saved current PATH to global config (env_path).")
-
-    plat = get_platform()
-    if plat.startswith("linux"):
-        _setup_linux_cron()
-    elif plat == "darwin":
-        _setup_macos_launchd()
-
-
-def remove():
-    plat = get_platform()
-    if plat == "linux":
-        _remove_linux_cron()
-    elif plat == "darwin":
-        _remove_macos_launchd()
-
-
-def start():
-    platform = get_platform()
-    if platform == "darwin":
-        _start_macos_launchd()
-    else:
-        _start_linux_cron()
-
-
-def stop():
-    platform = get_platform()
-    if platform == "darwin":
-        _stop_macos_launchd()
-    else:
-        _stop_linux_cron()
-
-
-def restart():
-    stop()
-    start()
-
-
-def status():
-    platform = get_platform()
-    if platform == "darwin":
-        if LAUNCHD_PLIST_PATH.exists():
-            try:
-                result = subprocess.run(
-                    ["launchctl", "print", _launchd_label()],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+@contextmanager
+def _registration_lock():
+    import fcntl
+
+    from .config import KAGE_GLOBAL_DIR
+
+    KAGE_GLOBAL_DIR.mkdir(parents=True, exist_ok=True)
+    with (KAGE_GLOBAL_DIR / "cron.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _linux_update(project: Path, action: str, command: list[str] | None = None) -> None:
+    marker = f"# kage-project:{_project_key(project)}"
+    with _registration_lock():
+        lines = _read_linux_crontab().splitlines()
+        entries = [line for line in lines if line.endswith(f" {marker}")]
+        if action == "status":
+            state = "not installed"
+            if entries:
+                state = "stopped" if entries[0].startswith("# ") else "scheduled"
+            typer.echo(f"{project}: {state}")
+            return
+        lines = [line for line in lines if not line.endswith(f" {marker}")]
+        if command is not None:
+            # cron treats % specially even within shell quotes.
+            shell_command = shlex.join(command).replace("%", r"\%")
+            lines.append(f"* * * * * {shell_command} {marker}")
+        elif action != "remove":
+            if not entries:
+                raise typer.BadParameter(
+                    "Project is not installed. Run kage cron install <dir>."
                 )
-                if result.returncode == 0:
-                    typer.echo(
-                        f"[ACTIVE] launchd agent '{LAUNCHD_PLIST_ID}' is loaded."
-                    )
-                else:
-                    typer.echo(
-                        f"[STOPPED] launchd agent exists at {LAUNCHD_PLIST_PATH} but is not loaded."
-                    )
-            except Exception:
-                typer.echo(f"[ACTIVE] launchd agent present at {LAUNCHD_PLIST_PATH}")
+            entry = entries[0].removeprefix("# ")
+            lines.append(f"# {entry}" if action == "stop" else entry)
+        if (entries or command is not None) and not _write_linux_crontab(
+            "".join(f"{line}\n" for line in lines)
+        ):
+            raise typer.BadParameter("Could not update the user's crontab.")
+
+
+def _project_key(project: Path) -> str:
+    return hashlib.sha256(os.fsencode(project)).hexdigest()[:24]
+
+
+def _macos_update(project: Path, action: str, command: list[str] | None = None) -> None:
+    label = f"com.kage.scheduler.{_project_key(project)}"
+    path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{label}"
+    with _registration_lock():
+        if action == "status":
+            if not path.exists():
+                typer.echo(f"{project}: not installed")
+                return
+            loaded = (
+                subprocess.run(
+                    ["launchctl", "print", service], capture_output=True
+                ).returncode
+                == 0
+            )
+            typer.echo(f"{project}: {'scheduled' if loaded else 'stopped'}")
+            return
+        if not path.exists() and command is None:
+            if action == "remove":
+                return
+            raise typer.BadParameter(
+                "Project is not installed. Run kage cron install <dir>."
+            )
+        subprocess.run(["launchctl", "bootout", service], capture_output=True)
+        if action == "remove":
+            path.unlink(missing_ok=True)
+            return
+        if action == "stop":
+            return
+        if command is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as stream:
+                plistlib.dump(
+                    {
+                        "Label": label,
+                        "ProgramArguments": command,
+                        "StartInterval": 60,
+                        "WorkingDirectory": str(project),
+                        "EnvironmentVariables": {
+                            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+                        },
+                    },
+                    stream,
+                )
+        subprocess.run(["launchctl", "enable", service], capture_output=True)
+        if subprocess.run(["launchctl", "bootstrap", domain, str(path)]).returncode:
+            raise typer.BadParameter(f"Could not load {path}.")
+
+
+def _update(project: Path, action: str, command: list[str] | None = None) -> None:
+    if any(char in str(project) for char in "\r\n"):
+        raise typer.BadParameter("Project directory cannot contain line breaks.")
+    platform = get_platform()
+    try:
+        if platform.startswith("linux"):
+            _linux_update(project, action, command)
+        elif platform == "darwin":
+            _macos_update(project, action, command)
         else:
-            typer.echo("[NOT INSTALLED] No launchd agent found.")
-    else:
+            raise typer.BadParameter(f"Unsupported scheduler platform: {platform}")
+    except OSError as exc:
+        raise typer.BadParameter(
+            f"Could not access the system scheduler: {exc}"
+        ) from exc
+
+
+def install(project: Path, *, container: bool = False) -> None:
+    if container:
+        from .container import ContainerError, backend_problem, load_container_config
+
+        if problem := backend_problem():
+            raise typer.BadParameter(problem)
         try:
-            current_cron = _read_linux_crontab()
-            if any(
-                _line_has_scheduler_entry(line) for line in current_cron.splitlines()
-            ):
-                if any(
-                    line.strip().startswith("#") and _line_has_scheduler_entry(line)
-                    for line in current_cron.splitlines()
-                ):
-                    typer.echo(
-                        "[STOPPED] kage entry exists but is commented out in crontab."
-                    )
-                else:
-                    typer.echo("[ACTIVE] kage entry found in crontab.")
-            else:
-                typer.echo("[NOT INSTALLED] No kage entry in crontab.")
-        except subprocess.CalledProcessError:
-            typer.echo("[NOT INSTALLED] No crontab found.")
+            load_container_config(project)
+        except ContainerError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    command = [
+        get_kage_path(),
+        "cron",
+        "run-in-container" if container else "run",
+        str(project),
+    ]
+    if any("\r" in word or "\n" in word for word in command):
+        raise typer.BadParameter("Scheduler arguments cannot contain line breaks.")
+    # A custom per-line PATH preserves the user's providers without changing
+    # the environment of other crontab entries.
+    if get_platform().startswith("linux"):
+        path = os.defpath + ":/usr/local/bin:" + str(Path.home() / ".local" / "bin")
+        command = ["/usr/bin/env", f"PATH={path}", *command]
+    _update(project, "install", command)
+
+
+def remove(project: Path) -> None:
+    _update(project, "remove")
+
+
+def start(project: Path) -> None:
+    _update(project, "start")
+
+
+def stop(project: Path) -> None:
+    _update(project, "stop")
+
+
+def restart(project: Path) -> None:
+    _update(project, "start")
+
+
+def status(project: Path) -> None:
+    _update(project, "status")

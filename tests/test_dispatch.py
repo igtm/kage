@@ -32,6 +32,9 @@ AGY_TIMEOUT = (
 
 @pytest.fixture
 def isolated_dispatch_db(tmp_path, monkeypatch):
+    for key in (agent_mod.AGENT_NAME_ENV_VAR, agent_mod.RUN_ID_ENV_VAR):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     db_path = tmp_path / "kage.db"
     logs_path = tmp_path / "logs"
     monkeypatch.setattr(db_mod, "KAGE_DB_PATH", db_path)
@@ -61,7 +64,7 @@ def _config(tmp_path: Path, *, connector_agent: str = "public") -> GlobalConfig:
     return GlobalConfig(
         default_agent="kage",
         agents={
-            "public": AgentConfig(name="public", default_working_dir=str(tmp_path))
+            "public": AgentConfig(name="public", working_dir=str(tmp_path))
         },
         connectors={
             "discord_public": {

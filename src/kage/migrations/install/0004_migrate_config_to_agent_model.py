@@ -20,7 +20,7 @@ def _config_path() -> Path:
 
 
 def _projects_list() -> Path:
-    return kage_config.KAGE_PROJECTS_LIST
+    return kage_config.KAGE_GLOBAL_DIR / "projects.list"
 
 
 def _iter_project_config_paths() -> list[Path]:

@@ -260,16 +260,16 @@ def test_top_level_run_requires_task_name():
     assert result.exit_code == 2
 
 
-def test_cron_run_executes_scheduler(mocker):
-    run_all = mocker.patch("kage.scheduler.run_all_scheduled_tasks")
+def test_cron_run_executes_scheduler(mocker, tmp_path):
+    run_all = mocker.patch("kage.scheduler.run_scheduled_tasks")
 
-    result = runner.invoke(app, ["cron", "run"])
+    result = runner.invoke(app, ["cron", "run", str(tmp_path)])
 
     assert result.exit_code == 0
-    run_all.assert_called_once_with()
+    run_all.assert_called_once_with(tmp_path)
 
 
-def test_task_list_shows_compiled_statuses(mocker, tmp_path: Path):
+def test_task_list_shows_compiled_statuses(mocker, tmp_path: Path, monkeypatch):
     project_dir = tmp_path / "workspace" / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.md"
     shell_file = project_dir / ".kage" / "tasks" / "shell.md"
@@ -288,7 +288,7 @@ def test_task_list_shows_compiled_statuses(mocker, tmp_path: Path):
         providers={"gemini": ProviderConfig(command="gemini")},
     )
 
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
     mocker.patch(
         "kage.config.get_global_config",
         side_effect=lambda workspace_dir=None: cfg,
@@ -320,7 +320,7 @@ def test_task_list_shows_compiled_statuses(mocker, tmp_path: Path):
     assert str(project_dir) not in result.stdout
 
 
-def test_task_suspend_until_updates_frontmatter_without_body(mocker, tmp_path: Path):
+def test_task_suspend_until_updates_frontmatter_without_body(mocker, tmp_path: Path, monkeypatch):
     project_dir = tmp_path / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.md"
     task_file.parent.mkdir(parents=True)
@@ -336,7 +336,7 @@ Keep this body exactly.
 """,
         encoding="utf-8",
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
     mocker.patch(
         "kage.config.get_global_config",
         side_effect=lambda workspace_dir=None: GlobalConfig(timezone="UTC"),
@@ -362,7 +362,7 @@ Keep this body exactly.
     assert content.split("---\n", 2)[2] == "\n# Prompt\n\nKeep this body exactly.\n"
 
 
-def test_task_resume_removes_suspension_fields(mocker, tmp_path: Path):
+def test_task_resume_removes_suspension_fields(mocker, tmp_path: Path, monkeypatch):
     project_dir = tmp_path / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.md"
     task_file.parent.mkdir(parents=True)
@@ -378,7 +378,7 @@ hello
 """,
         encoding="utf-8",
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
 
     result = runner.invoke(app, ["task", "resume", "Nightly"])
 
@@ -389,7 +389,7 @@ hello
     assert content.endswith("\nhello\n")
 
 
-def test_task_suspend_updates_toml_task_section(mocker, tmp_path: Path):
+def test_task_suspend_updates_toml_task_section(mocker, tmp_path: Path, monkeypatch):
     project_dir = tmp_path / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.toml"
     task_file.parent.mkdir(parents=True)
@@ -407,7 +407,7 @@ command = "echo other"
 """.lstrip(),
         encoding="utf-8",
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
     mocker.patch(
         "kage.config.get_global_config",
         side_effect=lambda workspace_dir=None: GlobalConfig(timezone="UTC"),
@@ -433,7 +433,7 @@ command = "echo other"
     assert "suspended_until" not in doc["task_other"]
 
 
-def test_task_resume_removes_suspension_fields_from_toml_task(mocker, tmp_path: Path):
+def test_task_resume_removes_suspension_fields_from_toml_task(mocker, tmp_path: Path, monkeypatch):
     project_dir = tmp_path / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.toml"
     task_file.parent.mkdir(parents=True)
@@ -454,7 +454,7 @@ suspended_until = "2026-05-01T00:00:00+00:00"
 """.lstrip(),
         encoding="utf-8",
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
 
     result = runner.invoke(app, ["task", "resume", "Nightly"])
 
@@ -465,7 +465,7 @@ suspended_until = "2026-05-01T00:00:00+00:00"
     assert doc["task_other"]["suspended_until"] == "2026-05-01T00:00:00+00:00"
 
 
-def test_task_suspend_without_reason_preserves_existing_reason(mocker, tmp_path: Path):
+def test_task_suspend_without_reason_preserves_existing_reason(mocker, tmp_path: Path, monkeypatch):
     project_dir = tmp_path / "proj"
     task_file = project_dir / ".kage" / "tasks" / "nightly.md"
     task_file.parent.mkdir(parents=True)
@@ -481,7 +481,7 @@ hello
 """,
         encoding="utf-8",
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
     mocker.patch(
         "kage.config.get_global_config",
         side_effect=lambda workspace_dir=None: GlobalConfig(timezone="UTC"),
@@ -498,7 +498,7 @@ hello
     assert 'suspended_reason: "Keep this note"' in content
 
 
-def test_task_suspend_requires_project_when_ambiguous(mocker, tmp_path: Path):
+def test_task_suspend_only_changes_selected_project(tmp_path: Path):
     project_a = tmp_path / "a"
     project_b = tmp_path / "b"
     for project_dir in (project_a, project_b):
@@ -514,15 +514,15 @@ hello
 """,
             encoding="utf-8",
         )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_a, project_b])
 
     result = runner.invoke(
         app,
-        ["task", "suspend", "Nightly", "--until", "2026-05-09"],
+        ["task", "suspend", "Nightly", "--project", str(project_a), "--until", "2026-05-09"],
     )
 
-    assert result.exit_code == 1
-    assert "exists in multiple projects" in result.stdout
+    assert result.exit_code == 0
+    assert "suspended_until" in (project_a / ".kage/tasks/nightly.md").read_text()
+    assert "suspended_until" not in (project_b / ".kage/tasks/nightly.md").read_text()
 
 
 def test_task_run_force_passes_force_to_executor(mocker, tmp_path: Path):
@@ -618,10 +618,9 @@ def test_task_run_reports_non_started_executor_result(mocker, tmp_path: Path):
     assert "configuration is incomplete" in result.stdout
 
 
-def test_doctor_reports_stale_compiled_locks(mocker, tmp_path: Path):
+def test_doctor_reports_stale_compiled_locks(mocker, tmp_path: Path, monkeypatch):
     global_dir = tmp_path / ".kage"
     config_path = global_dir / "config.toml"
-    projects_list = global_dir / "projects.list"
     db_path = global_dir / "kage.db"
     logs_dir = global_dir / "logs"
     state_path = global_dir / "migrations" / "install_state.json"
@@ -631,7 +630,6 @@ def test_doctor_reports_stale_compiled_locks(mocker, tmp_path: Path):
     global_dir.mkdir(parents=True)
     logs_dir.mkdir(parents=True)
     config_path.write_text("", encoding="utf-8")
-    projects_list.write_text(str(project_dir) + "\n", encoding="utf-8")
     db_path.write_text("", encoding="utf-8")
     task_file.parent.mkdir(parents=True)
     task_file.write_text(
@@ -654,14 +652,13 @@ hello
 
     mocker.patch("kage.config.KAGE_GLOBAL_DIR", global_dir)
     mocker.patch("kage.config.KAGE_CONFIG_PATH", config_path)
-    mocker.patch("kage.config.KAGE_PROJECTS_LIST", projects_list)
     mocker.patch("kage.config.KAGE_DB_PATH", db_path)
     mocker.patch("kage.config.KAGE_LOGS_DIR", logs_dir)
     mocker.patch(
         "kage.config.get_global_config",
         side_effect=lambda workspace_dir=None: cfg,
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[project_dir])
+    monkeypatch.chdir(project_dir)
     mocker.patch(
         "kage.migrations.runner.get_install_migration_state_path",
         return_value=state_path,
@@ -689,7 +686,6 @@ hello
 def test_doctor_warns_when_default_engine_is_gemini(mocker, tmp_path: Path):
     global_dir = tmp_path / ".kage"
     config_path = global_dir / "config.toml"
-    projects_list = global_dir / "projects.list"
     db_path = global_dir / "kage.db"
     logs_dir = global_dir / "logs"
     state_path = global_dir / "migrations" / "install_state.json"
@@ -697,7 +693,6 @@ def test_doctor_warns_when_default_engine_is_gemini(mocker, tmp_path: Path):
     global_dir.mkdir(parents=True)
     logs_dir.mkdir(parents=True)
     config_path.write_text("", encoding="utf-8")
-    projects_list.write_text("", encoding="utf-8")
     db_path.write_text("", encoding="utf-8")
 
     cfg = GlobalConfig(
@@ -708,14 +703,12 @@ def test_doctor_warns_when_default_engine_is_gemini(mocker, tmp_path: Path):
 
     mocker.patch("kage.config.KAGE_GLOBAL_DIR", global_dir)
     mocker.patch("kage.config.KAGE_CONFIG_PATH", config_path)
-    mocker.patch("kage.config.KAGE_PROJECTS_LIST", projects_list)
     mocker.patch("kage.config.KAGE_DB_PATH", db_path)
     mocker.patch("kage.config.KAGE_LOGS_DIR", logs_dir)
     mocker.patch(
         "kage.config.get_global_config",
         side_effect=lambda workspace_dir=None: cfg,
     )
-    mocker.patch("kage.scheduler.get_projects", return_value=[])
     mocker.patch(
         "kage.migrations.runner.get_install_migration_state_path",
         return_value=state_path,

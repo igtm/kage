@@ -1230,7 +1230,7 @@ def test_discord_gateway_session_dispatches_message_create(tmp_path):
 def test_start_realtime_connector_spawns_detached_process(
     mock_alive, mock_popen, tmp_path
 ):
-    from kage.connectors.realtime_manager import start_realtime_connector
+    from kage.connectors.realtime_manager import _project_key, start_realtime_connector
 
     run_dir = tmp_path / "run"
     log_dir = tmp_path / "logs"
@@ -1251,19 +1251,19 @@ def test_start_realtime_connector_spawns_detached_process(
     assert started is True
     assert "12345" in msg
 
-    pid_path = run_dir / "connector-realtime-discord_test.pid"
+    pid_path = run_dir / f"connector-realtime-{_project_key()}-discord_test.pid"
     assert pid_path.exists()
     assert pid_path.read_text() == "12345"
 
 
 @patch("kage.connectors.realtime_manager._is_process_alive", return_value=True)
 def test_start_realtime_connector_skips_already_running(mock_alive, tmp_path):
-    from kage.connectors.realtime_manager import start_realtime_connector
+    from kage.connectors.realtime_manager import _project_key, start_realtime_connector
 
     run_dir = tmp_path / "run"
     lock_dir = tmp_path / "run" / "locks"
 
-    pid_path = run_dir / "connector-realtime-discord_test.pid"
+    pid_path = run_dir / f"connector-realtime-{_project_key()}-discord_test.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     pid_path.write_text("12345")
 
@@ -1280,12 +1280,12 @@ def test_start_realtime_connector_skips_already_running(mock_alive, tmp_path):
 @patch("kage.connectors.realtime_manager.os.kill")
 @patch("kage.connectors.realtime_manager._is_process_alive")
 def test_stop_realtime_connector_kills_process(mock_alive, mock_kill, tmp_path):
-    from kage.connectors.realtime_manager import stop_realtime_connector
+    from kage.connectors.realtime_manager import _project_key, stop_realtime_connector
 
     run_dir = tmp_path / "run"
     lock_dir = tmp_path / "run" / "locks"
 
-    pid_path = run_dir / "connector-realtime-discord_test.pid"
+    pid_path = run_dir / f"connector-realtime-{_project_key()}-discord_test.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     pid_path.write_text("12345")
 
@@ -1333,13 +1333,13 @@ def test_manage_realtime_processes_starts_missing(
 @patch("kage.connectors.realtime_manager.get_realtime_connector_names", return_value=[])
 @patch("kage.connectors.realtime_manager.stop_realtime_connector")
 def test_manage_realtime_processes_stops_unconfigured(mock_stop, mock_names, tmp_path):
-    from kage.connectors.realtime_manager import manage_realtime_processes
+    from kage.connectors.realtime_manager import _project_key, manage_realtime_processes
 
     run_dir = tmp_path / "run"
     lock_dir = tmp_path / "run" / "locks"
 
     # Stale PID file for a connector that is no longer configured
-    pid_path = run_dir / "connector-realtime-stale.pid"
+    pid_path = run_dir / f"connector-realtime-{_project_key()}-stale.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     pid_path.write_text("99999")
 
@@ -1373,7 +1373,7 @@ def test_rotate_log_rotates_existing_log_and_cleans_old(tmp_path):
         _rotate_log("discord_test")
 
         assert not log_path.exists()
-        rotated = list(log_path.parent.glob("connector-realtime-discord_test.log.*"))
+        rotated = list(log_path.parent.glob(f"{log_path.name}.*"))
         assert len(rotated) == 1
         assert rotated[0].read_text() == "old log content"
 
