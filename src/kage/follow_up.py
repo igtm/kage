@@ -280,6 +280,9 @@ def _update_topics(
     for observation in OBSERVATIONS.validate_python(result.topics):
         key = observation.key
         fresh = observation.source_id in unreviewed
+        if key in state.topics and key not in due and not fresh:
+            # The model may repeat a baseline that was provided for context.
+            continue
         if key in seen or (key not in due and not fresh):
             raise ValueError(
                 "Research result contains a duplicate or unsupported topic"
