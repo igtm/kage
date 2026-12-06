@@ -220,6 +220,34 @@ def test_valid_notice_survives_invalid_topic_memo(setup_follow_up):
     send.assert_called_once()
 
 
+def test_echoed_topic_does_not_block_new_conversation_review(setup_follow_up):
+    now, _, connector, generate, send = setup_follow_up
+    connector._record_follow_up_message("researcher", "first", now[0], "掃除機の比較")
+    now[0] += follow_up.INITIAL_DELAY
+    generate.return_value = research_result(
+        [{"key": "vacuum", "context": "前回の比較", "source_id": "first"}]
+    )
+    follow_up.tick()
+    baseline = read_state(connector).topics["vacuum"]
+
+    connector._record_follow_up_message("researcher", "second", now[0], "今は椅子も検討中")
+    now[0] += follow_up.INITIAL_DELAY
+    generate.return_value = research_result(
+        [
+            {"key": "vacuum", "context": "参考として繰り返した比較"},
+            {"key": "chair", "context": "検討中の椅子", "source_id": "second"},
+        ]
+    )
+    follow_up.tick()
+
+    state = read_state(connector)
+    assert state.retry_at == 0
+    assert state.topics["vacuum"] == baseline
+    assert state.topics["chair"].context == "検討中の椅子"
+    assert all(turn.reviewed for turn in state.turns)
+    send.assert_not_called()
+
+
 def test_backoff_repeats_monthly_and_only_matching_topics_reset(setup_follow_up):
     now, _, connector, generate, _ = setup_follow_up
     connector._record_follow_up_message(
