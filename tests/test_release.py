@@ -20,7 +20,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 '[project]\nname = "kage-ai"\nversion = "1.2.3"\n',
                 encoding="utf-8",
             )
-            plan = release.build_release_plan(["release:minor"], 42, pyproject_path)
+            plan = release.build_release_plan(["release:minor"], pyproject_path)
 
         self.assertTrue(plan.release)
         self.assertEqual(plan.version, "1.3.0")
@@ -57,7 +57,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 '[project]\nname = "kage-ai"\nversion = "1.2.3"\n',
                 encoding="utf-8",
             )
-            plan = release.build_release_plan(["release:patch"], 7, pyproject_path)
+            plan = release.build_release_plan(["release:patch"], pyproject_path)
             release.apply_release_plan(plan, pyproject_path)
             content = pyproject_path.read_text(encoding="utf-8")
 

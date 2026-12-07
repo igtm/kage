@@ -110,7 +110,6 @@ def update_project_version(pyproject_path: Path, next_version: str) -> None:
 
 def build_release_plan(
     labels: Iterable[str],
-    pr_number: int,
     pyproject_path: Path,
 ) -> ReleasePlan:
     release_label = select_release_label(labels)
@@ -147,7 +146,7 @@ def write_github_output(output_path: Path, plan: ReleasePlan) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Plan and apply a release bump.")
     parser.add_argument("--labels", default="", help="Comma-separated PR labels.")
-    parser.add_argument("--pr-number", type=int, help="Pull request number.")
+    parser.add_argument("--pr-number", type=int, help=argparse.SUPPRESS)
     parser.add_argument(
         "--pyproject",
         type=Path,
@@ -180,12 +179,7 @@ def main() -> int:
         print(select_pending_release_label(json.load(sys.stdin), args.since))
         return 0
 
-    if args.pr_number is None:
-        raise ValueError(
-            "--pr-number is required unless --select-pending-label is used"
-        )
-
-    plan = build_release_plan(parse_labels(args.labels), args.pr_number, args.pyproject)
+    plan = build_release_plan(parse_labels(args.labels), args.pyproject)
     apply_release_plan(plan, args.pyproject)
     if args.github_output is not None:
         write_github_output(args.github_output, plan)
