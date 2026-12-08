@@ -13,17 +13,22 @@ tlc -workers 1 -continue -metadir "$(mktemp -d)" -config skills/verify-follow-up
 
 `/statechart` で結果と最短の反例を確認する。使い方はインストール済みのスキルに従う。
 
-## 現行モデルと対応する実装
+## モデルと実装の対応
 
-比較元は `6381d4ce82881b4b38e0df55dae2ce1442f39402`（v0.17.1）。`Outbox.tla` はその後の送信待ち永続化をモデル化する。以下の関数を変更するときはモデルとテストも再照合する。
+比較元は v0.17.2。`Outbox.tla` は通知の永続化、事実の重複判定、Telegram の新着投稿の保存順序を表す。以下の関数を変えたらモデルとテストを再照合する。
 
 | モデル | 実装 |
 |---|---|
-| `StartResearch`、`Queue` | `follow_up.tick` はファイルロックで直列化する。`_research` はメモと送信待ちの通知を、revision を照合して同じ SQLite トランザクションで保存する。 |
-| `NewPost`、`Cancel`、`Claim` | `record_user_message` が新着投稿で会話の世代を進める。`_deliver_pending` は SQLite のトランザクション内で世代を比較し、送信直前に claim を永続化する。 |
-| `RestartBeforeClaim`、`UncertainOrInterrupted` | 未着手の通知は次の cron に引き継がれる。着手済みで結果が残っていない通知は受理された可能性があり、同じキーを再送しない。 |
-| `RateLimitedAndDueAgain`、`PermanentlyRejected`、`Accepted` | `TelegramConnector.send_message` は通知全体を未受理と判断できるときだけ拒否を返す。`_deliver_pending` は送信制限なら待ち時間を保存し、恒久的拒否なら終了する。受理や部分配信は送信済みキーを記録する。 |
+| `StartResearch`、`Queue` | `follow_up.tick` は cron のファイルロックを取り、`_research` がメモと送信待ちの通知を revision の照合と同じトランザクションで保存する。`_prepare_notice` が、別のキーや話題名でも同じ正規化済みの事実を照合する。 |
+| `NewPost`、`Cancel`、`Claim` | Telegram の `record_user_message` と `_deliver_pending` が、会話単位で同じファイルロックを使う。SQLite に保存済みの投稿があれば `_deliver_pending_in_order` は古い通知を取り消す。送信処理中は同じ会話の投稿の保存を待たせる。 |
+| `RestartBeforeClaim`、`UncertainOrInterrupted` | 未着手の通知は次の cron に引き継がれる。着手済みで結果が残っていない通知は受理された可能性があるため、同じ通知キーと事実を再送しない。 |
+| `RateLimitedAndDueAgain`、`PermanentlyRejected`、`Accepted` | `TelegramConnector.send_message` は通知全体を未受理と判断できるときだけ拒否を返す。レート制限は待ち時間を保存して再開し、恒久的拒否は終了する。受理や部分配信は同じ通知キーと事実を記録する。 |
 
-同じ正規化済みキーの二重送信を防ぐ `OneSendPerKey` と、着手時点で会話が新しい `FreshAtClaim` を検査する。`NoGenerationCheck.cfg` では `FreshAtClaim` が破れることを確認する。`OneSendPerFactualChange` は、同じ事実に異なるキーが付くと現在も破れる。比較元のモデルは `FollowUp.tla` と `FollowUp.cfg` に残している。
+## 確認する条件
 
-範囲は共有 DB と同じロックを使う cron、1つの通知先、1つの話題、1件の新着投稿、2つのキー、最大2回の受理。送信直前の claim 以降にも新着投稿は起き得る。タイミングは期限到達に抽象化し、Telegram の分割配信、別 DB や別ホスト、設定の変更、LLM の判断精度は対象外。再起動と Telegram の応答区分は `tests/test_follow_up.py` で検証する。
+- `OneSendPerKey` は同じ正規化済みの通知キーで二重送信しないことを検査する。
+- `OneSendPerFactualChange` は同じ構造化された事実に複数の通知キーが付いても二重送信しないことを検査する。
+- `FreshAtClaim` と `FreshAtDelivery` は SQLite に保存済みの投稿があれば、古い通知を着手から受理確認まで進めないことを検査する。
+- `NoFactOrOrder.cfg` では事実の照合および受信記録と送信の直列化を外し、`OneSendPerFactualChange` と `FreshAtDelivery` の反例が出ることを確認する。`NoGenerationCheck.cfg` では `FreshAtClaim` の反例を確認する。
+
+モデルの範囲は共有 DB と同じファイルロックを使う cron と Telegram リスナー、1つの通知先、同じ事実を指す2つのキー、1件の新着投稿、最大2回の受理。投稿が Telegram 側に到着してから kage が受信して保存するまでの遅延、応答が不明な送信の実際の受理時刻、分割配信、別 DB、外部ソースの正しさは対象外。事実を表す項目自体が異なる場合の意味の同一性は仮定しない。構造化できない場合の同一文面による重複防止、価格・通貨の正規化、相異なる価格の通知、再起動や送信中の別会話への非干渉は Python テストで確認する。

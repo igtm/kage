@@ -1,6 +1,8 @@
 import io
 import json
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -339,6 +341,166 @@ def queue_example(fixture):
     )
 
     generate.return_value["run_id"] = "follow-up-run"
+
+
+@pytest.mark.parametrize("uncertain_first_delivery", [False, True])
+def test_same_structured_fact_survives_new_keys_and_wording(
+    setup_follow_up, uncertain_first_delivery
+):
+    queue_example(setup_follow_up)
+    now, _, connector, generate, send = setup_follow_up
+    first = json.loads(generate.return_value["stdout"])
+    fact = {
+        "subject": "Maker ABC-123",
+        "attribute": "price",
+        "value": "30,000.00",
+        "unit": "JPY",
+    }
+    first["notice"]["fact"] = fact
+    generate.return_value["stdout"] = json.dumps(first)
+    if uncertain_first_delivery:
+        send.return_value = ConnectorDelivery(errors=["Response lost"])
+    follow_up.tick()
+    send.assert_called_once()
+    assert read_state(connector).consumed_facts == [
+        follow_up.NoticeFact(
+            subject="maker abc-123", attribute="price", value="30000", unit="jpy"
+        )
+    ]
+
+    first["topics"][0].pop("source_id")
+    now[0] += follow_up.DAY
+    repeated = first["notice"] | {
+        "change_key": "abc-now-30k",
+        "message": "ABC-123 が予算内の3万円になっています。",
+        "fact": {
+            "subject": "ＭＡＫＥＲ　ＡＢＣ-１２３",
+            "attribute": "販売価格",
+            "value": "3",
+            "unit": "万円",
+        },
+    }
+    generate.return_value = research_result(first["topics"], repeated)
+    follow_up.tick()
+    assert generate.call_count == 2
+    assert (
+        json.loads(generate.call_args.args[0])["previously_handled_facts"][0]["value"]
+        == "30000"
+    )
+    send.assert_called_once()
+
+    now[0] += 3 * follow_up.DAY
+    changed = first["notice"] | {
+        "change_key": "abc-now-29k",
+        "fact": fact | {"value": "29000"},
+    }
+    send.return_value = ConnectorDelivery(posted_message_id="5")
+    generate.return_value = research_result(first["topics"], changed)
+    follow_up.tick()
+    assert send.call_count == 2
+    assert read_state(connector).consumed_facts[-1].value == "29000"
+
+
+def test_previously_handled_fact_is_shared_between_topics_in_the_same_conversation(
+    setup_follow_up,
+):
+    queue_example(setup_follow_up)
+    now, _, connector, generate, send = setup_follow_up
+    first = json.loads(generate.return_value["stdout"])
+    fact = {
+        "subject": "maker/abc-123",
+        "attribute": "price",
+        "value": "30000",
+        "unit": "jpy",
+    }
+    first["notice"]["fact"] = fact
+    generate.return_value["stdout"] = json.dumps(first)
+    follow_up.tick()
+
+    now[0] += follow_up.DAY - follow_up.INITIAL_DELAY
+    connector._record_follow_up_message(
+        "researcher", "t2", now[0], "別の比較でもABC-123を見た"
+    )
+    now[0] += follow_up.INITIAL_DELAY
+    topics = [
+        {"key": "vacuum", "context": "価格は同じ"},
+        {"key": "second-topic", "context": "別の比較", "source_id": "t2"},
+    ]
+    notice = {
+        "topic_key": "second-topic",
+        "change_key": "second-topic-price",
+        "message": "ABC-123 が3万円です。",
+        "source_id": "t2",
+        "fact": fact,
+    }
+    generate.return_value = research_result(topics, notice)
+    follow_up.tick()
+    assert generate.call_count == 2
+    assert "second-topic" in read_state(connector).topics
+    send.assert_called_once()
+
+
+def test_same_notice_body_is_deduplicated_when_result_has_no_valid_fact(
+    setup_follow_up,
+):
+    queue_example(setup_follow_up)
+    now, _, _, generate, send = setup_follow_up
+    follow_up.tick()
+    send.assert_called_once()
+
+    result = json.loads(generate.return_value["stdout"])
+    result["topics"][0].pop("source_id")
+    result["notice"].update(
+        change_key="replacement-key",
+        source_url="https://example.com/confirmation",
+        fact={"subject": "incomplete"},
+    )
+    generate.return_value = research_result(result["topics"], result["notice"])
+    now[0] += follow_up.DAY
+    follow_up.tick()
+    assert generate.call_count == 2
+    send.assert_called_once()
+
+
+def test_telegram_orders_committed_inbound_posts_with_delivery_by_conversation(
+    setup_follow_up,
+):
+    queue_example(setup_follow_up)
+    now, config, connector, _, send = setup_follow_up
+    other = _build_connector(
+        "other", config.connectors["my_telegram"] | {"chat_id": "456"}
+    )
+    sending = Event()
+    release = Event()
+    recording = Event()
+
+    def post_notice(_message):
+        sending.set()
+        assert release.wait(5)
+        assert read_state(connector).turns[-1].id == "t1"
+        return ConnectorDelivery(posted_message_id="5")
+
+    def record_new_turn():
+        recording.set()
+        connector._record_follow_up_message("researcher", "t2", now[0], "もう買った")
+
+    send.side_effect = post_notice
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        delivery = pool.submit(follow_up.tick)
+        try:
+            assert sending.wait(5)
+            writer = pool.submit(record_new_turn)
+            assert recording.wait(5)
+            other._record_follow_up_message("researcher", "t3", now[0], "別の会話")
+            assert read_state(other).turns[-1].id == "t3"
+            with pytest.raises(FutureTimeout):
+                writer.result(timeout=0.25)
+        finally:
+            release.set()
+        delivery.result(timeout=5)
+        writer.result(timeout=5)
+    assert read_state(connector).turns[-1].id == "t2"
+    assert read_state(connector).delivered_changes == {"vacuum": ["price-drop"]}
 
 
 @pytest.mark.parametrize("new_post", [False, True])

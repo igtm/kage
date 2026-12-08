@@ -5,11 +5,14 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import re
 import sqlite3
 import time
-from contextlib import closing
+import unicodedata
+from contextlib import closing, contextmanager
+from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -64,7 +67,15 @@ Return one JSON object with a "topics" array. Each item has:
 Cover all due topics. Omit untouched topics and use an empty array when appropriate.
 Optionally return one "notice" object with "topic_key", a stable factual "change_key",
 "message" in the user's language, and "source_url" when there is a verified public
-source. For a new or revived topic, include the unreviewed user message "source_id"
+source. Include a "fact" object with "subject", "attribute", "value" and "unit"
+(omit unit if there is none). Use the same verified product/model ID, package name
+or other stable subject identifier across notices. Include the seller in the subject
+for seller-specific offers. Describe only the changed fact.
+Reuse the attribute and unit from prior facts about that subject. For product prices
+use attribute "price", an unformatted decimal amount, and the ISO currency code
+(e.g. {"subject":"Maker ABC-123","attribute":"price","value":"30000","unit":"JPY"}).
+For releases use the package identifier, attribute "version", and the release version.
+For a new or revived topic, include the unreviewed user message "source_id"
 in the notice. Decide whether the user would benefit from knowing now. Notify when
 research confirms a meaningful development, useful new information, or relevant
 progress on something the user was doing. Explain what changed and why it matters.
@@ -98,6 +109,15 @@ class Topic(BaseModel):
     step: int = 0
 
 
+class NoticeFact(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    subject: str = Field(min_length=1, max_length=256)
+    attribute: str = Field(min_length=1, max_length=64)
+    value: str = Field(min_length=1, max_length=256)
+    unit: str = Field(default="", max_length=32)
+
+
 class PendingNotice(BaseModel):
     topic_key: str
     change_key: str
@@ -106,6 +126,8 @@ class PendingNotice(BaseModel):
     next_at: float
     run_id: str | None = None
     started_at: float | None = None
+    fact: NoticeFact | None = None
+    message_fingerprint: str | None = None
 
 
 class State(BaseModel):
@@ -117,6 +139,9 @@ class State(BaseModel):
     last_notice_at: float = 0
     delivered_changes: dict[str, list[str]] = Field(default_factory=dict)
     uncertain_changes: dict[str, list[str]] = Field(default_factory=dict)
+    consumed_facts: list[NoticeFact] = Field(default_factory=list)
+    # For each body fingerprint, remember whether a notice lacked a structured fact.
+    consumed_bodies: dict[str, dict[str, bool]] = Field(default_factory=dict)
     retry_at: float = 0
 
     def next_at(self) -> float | None:
@@ -154,6 +179,7 @@ class Notice(BaseModel):
     message: str = Field(min_length=1)
     source_url: str | None = None
     source_id: str | None = None
+    fact: object = None
 
 
 class ResearchResult(BaseModel):
@@ -228,6 +254,19 @@ def _save(conn: sqlite3.Connection, scope: str, revision: int, state: State) -> 
     return result.rowcount == 1
 
 
+@contextmanager
+def _conversation_order(connector: BaseConnector, scope: str) -> Iterator[None]:
+    if connector.config.type != "telegram":
+        yield
+        return
+    lock_dir = KAGE_DB_PATH.with_suffix(".follow-up-scopes")
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(scope.encode()).hexdigest()
+    with (lock_dir / name).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def record_user_message(
     connector: BaseConnector,
     agent_name: str,
@@ -239,7 +278,7 @@ def record_user_message(
         return
     scope = _scope(connector, agent_name)
     try:
-        with closing(_connect()) as conn, conn:
+        with _conversation_order(connector, scope), closing(_connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             revision, state = _load(conn, scope)
             if state is None:
@@ -324,6 +363,45 @@ def _update_topics(
         turn.reviewed = True
 
 
+def _normalize_fact_text(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _canonical_fact(raw: object) -> NoticeFact | None:
+    if raw is None:
+        return None
+    try:
+        fact = NoticeFact.model_validate(raw)
+    except ValidationError:
+        # A missing or malformed fact must not discard a valid research memo.
+        return None
+    subject = _normalize_fact_text(fact.subject)
+    attribute = _normalize_fact_text(fact.attribute)
+    value = _normalize_fact_text(fact.value)
+    unit = _normalize_fact_text(fact.unit)
+    if attribute in {"price", "価格", "販売価格"}:
+        attribute = "price"
+        # Keep malformed or ambiguous numbers as text. Interpret explicit yen units
+        # only. An isolated currency symbol may refer to more than one currency.
+        yen_units = {"円": 0, "万円": 4}
+        if unit in yen_units or re.fullmatch(r"[a-z]{3}", unit):
+            if re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", value):
+                with localcontext() as context:
+                    context.prec = len(value) + 4
+                    amount = Decimal(value.replace(",", "")).scaleb(
+                        yen_units.get(unit, 0)
+                    )
+                value = format(amount, "f")
+                if "." in value:
+                    value = value.rstrip("0").rstrip(".")
+                if unit in yen_units:
+                    unit = "jpy"
+    try:
+        return NoticeFact(subject=subject, attribute=attribute, value=value, unit=unit)
+    except ValidationError:
+        return None
+
+
 def _prepare_notice(
     state: State, result: ResearchResult, due: set[str], now: float, run_id: str | None
 ) -> PendingNotice | None:
@@ -348,7 +426,17 @@ def _prepare_notice(
     uncertain = state.uncertain_changes.get(notice.topic_key, ())
     if change_key in delivered or change_key in uncertain:
         return None
+    fact = _canonical_fact(notice.fact)
+    if fact is not None and fact in state.consumed_facts:
+        return None
     message = notice.message
+    body = _normalize_fact_text(message)
+    fingerprint = hashlib.sha256(body.encode()).hexdigest()
+    previous = state.consumed_bodies.get(notice.topic_key, {}).get(fingerprint)
+    # Compare identical wording within a topic when either result lacks a fact.
+    # Two structured facts with the same caption can still represent distinct changes.
+    if previous is not None and (previous or fact is None):
+        return None
     if notice.source_url and not any(char.isspace() for char in notice.source_url):
         try:
             source = urlsplit(notice.source_url)
@@ -367,6 +455,8 @@ def _prepare_notice(
         generation=state.generation,
         next_at=now,
         run_id=run_id,
+        fact=fact,
+        message_fingerprint=fingerprint,
     )
 
 
@@ -396,6 +486,11 @@ def _finish_notice(state: State, pending: PendingNotice, outcome: str) -> None:
             else state.delivered_changes
         )
         changes.setdefault(pending.topic_key, []).append(pending.change_key)
+        if pending.fact is not None:
+            state.consumed_facts.append(pending.fact)
+        if fingerprint := pending.message_fingerprint:
+            bodies = state.consumed_bodies.setdefault(pending.topic_key, {})
+            bodies[fingerprint] = bodies.get(fingerprint, False) or pending.fact is None
         notice_at = pending.started_at if outcome == "delivery_unknown" else time.time()
         if notice_at is not None:
             state.last_notice_at = max(state.last_notice_at, notice_at)
@@ -417,8 +512,16 @@ def _log_notice(pending: PendingNotice, connector: BaseConnector, outcome: str) 
 def _deliver_pending(
     conn: sqlite3.Connection, connector: BaseConnector, scope: str
 ) -> bool:
-    # The caller holds the scheduler lock. A persisted claim left by a previous
-    # owner may have reached the connector and must never be replayed.
+    # Order network delivery against committed incoming posts for this scope only.
+    # Never hold a SQLite write transaction across the connector call.
+    with _conversation_order(connector, scope):
+        return _deliver_pending_in_order(conn, connector, scope)
+
+
+def _deliver_pending_in_order(
+    conn: sqlite3.Connection, connector: BaseConnector, scope: str
+) -> bool:
+    # A persisted claim left by a previous scheduler may have reached the connector.
     outcome = None
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -461,7 +564,7 @@ def _deliver_pending(
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         revision, state = _load(conn, scope)
-        # Inbound messages can update the row while the network request is in flight.
+        # Reply metadata may change the row during the connector call.
         if state is None or state.pending_notice is None:
             raise RuntimeError("Follow-up claim disappeared during delivery")
         if retry_after is not None:
@@ -496,6 +599,9 @@ def _research(
             "previously_announced": {
                 key: state.delivered_changes.get(key, [])[-10:] for key in state.topics
             },
+            "previously_handled_facts": [
+                fact.model_dump() for fact in state.consumed_facts[-HISTORY_LIMIT:]
+            ],
         },
         ensure_ascii=False,
     )
