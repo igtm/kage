@@ -25,7 +25,7 @@ from .config import (
 )
 from .connector_payload import ConnectorMessage
 from .connectors.runner import _build_connector, _filter_for_agent
-from .runs import write_run_metadata
+from .runs import load_run_metadata, write_run_metadata
 
 if TYPE_CHECKING:
     from .connectors.base import BaseConnector
@@ -98,15 +98,32 @@ class Topic(BaseModel):
     step: int = 0
 
 
+class PendingNotice(BaseModel):
+    topic_key: str
+    change_key: str
+    message: str
+    generation: int
+    next_at: float
+    run_id: str | None = None
+    started_at: float | None = None
+
+
 class State(BaseModel):
     turns: list[ChatTurn] = Field(default_factory=list)
     topics: dict[str, Topic] = Field(default_factory=dict)
     last_user_at: float
+    generation: int = 0
+    pending_notice: PendingNotice | None = None
     last_notice_at: float = 0
     delivered_changes: dict[str, list[str]] = Field(default_factory=dict)
+    uncertain_changes: dict[str, list[str]] = Field(default_factory=dict)
     retry_at: float = 0
 
     def next_at(self) -> float | None:
+        if pending := self.pending_notice:
+            if pending.started_at is not None or pending.generation != self.generation:
+                return 0
+            return pending.next_at
         due = [topic.next_at for topic in self.topics.values()]
         if any(not turn.reviewed for turn in self.turns):
             due.append(self.last_user_at + INITIAL_DELAY)
@@ -229,6 +246,7 @@ def record_user_message(
                 state = State(last_user_at=posted_at)
             if any(turn.id == source_id for turn in state.turns):
                 return
+            state.generation += 1
             state.last_user_at = max(state.last_user_at, posted_at)
             state.turns.append(
                 ChatTurn(
@@ -306,9 +324,9 @@ def _update_topics(
         turn.reviewed = True
 
 
-def _notice_text(
-    state: State, result: ResearchResult, due: set[str], now: float
-) -> str | None:
+def _prepare_notice(
+    state: State, result: ResearchResult, due: set[str], now: float, run_id: str | None
+) -> PendingNotice | None:
     notice = result.notice
     if notice is None:
         return None
@@ -326,13 +344,11 @@ def _notice_text(
     ):
         return None
     change_key = " ".join(notice.change_key.casefold().split())
-    delivered = state.delivered_changes.setdefault(notice.topic_key, [])
-    if change_key in delivered:
+    delivered = state.delivered_changes.get(notice.topic_key, ())
+    uncertain = state.uncertain_changes.get(notice.topic_key, ())
+    if change_key in delivered or change_key in uncertain:
         return None
-    # Reserve before contacting the connector. A partial or ambiguous delivery
-    # must not cause the same unsolicited message to be sent again.
-    delivered.append(change_key)
-    state.last_notice_at = now
+    message = notice.message
     if notice.source_url and not any(char.isspace() for char in notice.source_url):
         try:
             source = urlsplit(notice.source_url)
@@ -341,10 +357,121 @@ def _notice_text(
                 and source.hostname
                 and not source.username
             ):
-                return f"{notice.message}\n{notice.source_url}"
+                message = f"{message}\n{notice.source_url}"
         except ValueError:
             pass
-    return notice.message
+    return PendingNotice(
+        topic_key=notice.topic_key,
+        change_key=change_key,
+        message=message,
+        generation=state.generation,
+        next_at=now,
+        run_id=run_id,
+    )
+
+
+def _current_connector(
+    name: str, scope: str, project_dir: Path | None
+) -> BaseConnector | None:
+    config = (
+        get_global_config(workspace_dir=project_dir)
+        if project_dir
+        else get_global_config()
+    )
+    settings = config.connectors.get(name, {})
+    if not follow_up_enabled(settings.get("follow_up")):
+        return None
+    current = _build_connector(name, settings)
+    if current is None:
+        return None
+    agent = get_agent_for_connector(config, name, settings)
+    return current if _scope(current, agent.name) == scope else None
+
+
+def _finish_notice(state: State, pending: PendingNotice, outcome: str) -> None:
+    if outcome in {"sent", "delivery_partial", "delivery_unknown"}:
+        changes = (
+            state.uncertain_changes
+            if outcome == "delivery_unknown"
+            else state.delivered_changes
+        )
+        changes.setdefault(pending.topic_key, []).append(pending.change_key)
+        notice_at = pending.started_at if outcome == "delivery_unknown" else time.time()
+        if notice_at is not None:
+            state.last_notice_at = max(state.last_notice_at, notice_at)
+    state.pending_notice = None
+
+
+def _log_notice(pending: PendingNotice, connector: BaseConnector, outcome: str) -> None:
+    if pending.run_id:
+        details = load_run_metadata(pending.run_id).get("follow_up")
+        if not isinstance(details, dict):
+            details = {}
+        write_run_metadata(
+            pending.run_id, {"follow_up": {**details, "outcome": outcome}}
+        )
+    if outcome in {"delivery_failed", "delivery_unknown", "delivery_retry"}:
+        print(f"[kage] Follow-up for {connector.name}: {outcome}.")
+
+
+def _deliver_pending(
+    conn: sqlite3.Connection, connector: BaseConnector, scope: str
+) -> bool:
+    # The caller holds the scheduler lock. A persisted claim left by a previous
+    # owner may have reached the connector and must never be replayed.
+    outcome = None
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        revision, state = _load(conn, scope)
+        if state is None or (pending := state.pending_notice) is None:
+            return False
+        if pending.started_at is not None:
+            outcome = "delivery_unknown"
+        elif pending.generation != state.generation:
+            outcome = "new_conversation"
+        elif pending.next_at > time.time():
+            return True
+        else:
+            pending.started_at = time.time()
+        if outcome is not None:
+            _finish_notice(state, pending, outcome)
+        _save(conn, scope, revision, state)
+    if outcome is not None:
+        _log_notice(pending, connector, outcome)
+        return True
+
+    retry_after = None
+    try:
+        delivery = connector.send_message(
+            ConnectorMessage(text=pending.message, run_id=pending.run_id)
+        )
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        outcome = "delivery_unknown"
+    else:
+        if delivery.posted_message_id:
+            outcome = "delivery_partial" if delivery.errors else "sent"
+        elif delivery.definitively_rejected and delivery.retry_after is not None:
+            retry_after = delivery.retry_after
+            outcome = "delivery_retry"
+        elif delivery.definitively_rejected:
+            outcome = "delivery_failed"
+        else:
+            outcome = "delivery_unknown"
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        revision, state = _load(conn, scope)
+        # Inbound messages can update the row while the network request is in flight.
+        if state is None or state.pending_notice is None:
+            raise RuntimeError("Follow-up claim disappeared during delivery")
+        if retry_after is not None:
+            state.pending_notice.started_at = None
+            state.pending_notice.next_at = time.time() + max(60, retry_after)
+        else:
+            _finish_notice(state, pending, outcome)
+        _save(conn, scope, revision, state)
+    _log_notice(pending, connector, outcome)
+    return True
 
 
 def _research(
@@ -353,6 +480,7 @@ def _research(
     config: GlobalConfig,
     agent: AgentConfig,
     scope: str,
+    project_dir: Path | None = None,
 ) -> None:
     revision, state = _load(conn, scope)
     now = time.time()
@@ -412,7 +540,7 @@ def _research(
         return
 
     updated = state.model_copy(deep=True)
-    message = _notice_text(updated, result, due, now)
+    updated.pending_notice = _prepare_notice(updated, result, due, now, run_id)
     try:
         _update_topics(updated, result, due, now)
         updated.retry_at = 0
@@ -422,48 +550,37 @@ def _research(
         updated.retry_at = now + INITIAL_DELAY
         details["topics_outcome"] = "retry"
 
-    current_config = get_global_config()
-    settings = current_config.connectors.get(connector.name, {})
-    if not follow_up_enabled(settings.get("follow_up")):
-        return
-    current = _build_connector(connector.name, settings)
-    if (
-        current is None
-        or _scope(
-            current,
-            get_agent_for_connector(current_config, current.name, settings).name,
-        )
-        != scope
-    ):
+    current = _current_connector(connector.name, scope, project_dir)
+    if current is None:
         return
     with conn:
         applied = _save(conn, scope, revision, updated)
-    outcome = (
-        ("retry" if updated.retry_at else "checked") if applied else "new_conversation"
-    )
-    if message and applied:
-        outcome = "delivery_failed"
-        try:
-            delivery = current.send_message(
-                ConnectorMessage(text=message, run_id=run_id)
-            )
-            if delivery.posted_message_id:
-                outcome = "delivery_partial" if delivery.errors else "sent"
-        finally:
-            if run_id:
-                write_run_metadata(
-                    run_id, {"follow_up": {**details, "outcome": outcome}}
-                )
-    elif run_id:
+    if not applied:
+        outcome = "new_conversation"
+    elif updated.pending_notice is not None:
+        outcome = "delivery_pending"
+    else:
+        outcome = "retry" if updated.retry_at else "checked"
+    if run_id:
         write_run_metadata(run_id, {"follow_up": {**details, "outcome": outcome}})
+    if outcome == "delivery_pending":
+        _deliver_pending(conn, current, scope)
 
 
 def tick(project_dir: Path | None = None) -> None:
-    """Run at most one due conversation review per OS scheduler invocation."""
+    """Resume a notice or run one due conversation review per OS scheduler invocation."""
     from .config import get_project_connector_names
 
-    config = get_global_config(workspace_dir=project_dir) if project_dir else get_global_config()
-    names = get_project_connector_names(config, project_dir) if project_dir else config.connectors
+    config = (
+        get_global_config(workspace_dir=project_dir)
+        if project_dir
+        else get_global_config()
+    )
+    names = (
+        get_project_connector_names(config, project_dir)
+        if project_dir
+        else config.connectors
+    )
     enabled = [
         (name, settings)
         for name, settings in config.connectors.items()
@@ -496,6 +613,8 @@ def tick(project_dir: Path | None = None) -> None:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return
-                _research(conn, connector, config, agent, scope)
+                current = _current_connector(connector.name, scope, project_dir)
+                if current is not None and not _deliver_pending(conn, current, scope):
+                    _research(conn, current, config, agent, scope, project_dir)
     except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
         print(f"[kage] Follow-up check failed ({type(exc).__name__}).")

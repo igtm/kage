@@ -166,6 +166,8 @@ Set `[connectors.<name>.follow_up]` with `enabled = true` to let that connector'
 
 Follow-up uses ordinary connector prompts. Return a notice when verified developments, useful new information, or relevant progress are worth sharing now. Include a verified public source link when available. Telegram can include rich blocks inside its follow-up notice.
 
+Pending notices are saved across restarts. New incoming messages cancel pending notices before sending begins. Telegram rate limits are retried, while uncertain deliveries appear in run metadata and are never automatically resent.
+
 
 ## Isolated Linux agents
 

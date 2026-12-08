@@ -431,6 +431,7 @@ def _print_run_details(record, json_output: bool = False):
 
     metadata = load_run_metadata(record)
     connector_meta = metadata.get("connector", {}) if isinstance(metadata, dict) else {}
+    follow_up_meta = metadata.get("follow_up")
     artifacts_meta = metadata.get("artifacts", {}) if isinstance(metadata, dict) else {}
     incoming_meta = (
         artifacts_meta.get("incoming", {}) if isinstance(artifacts_meta, dict) else {}
@@ -465,6 +466,8 @@ def _print_run_details(record, json_output: bool = False):
         ("stderr_log", record.stderr_path or "-"),
         ("events_log", record.events_path or "-"),
     ]
+    if isinstance(follow_up_meta, dict) and follow_up_meta.get("outcome"):
+        details.append(("follow_up_outcome", follow_up_meta["outcome"]))
     if connector_meta:
         details.extend(
             [
@@ -2982,7 +2985,7 @@ agent = "kage"            # bind to an [agents.<name>] table to isolate context
 > **Rich replies**: The Telegram system prompt uses `telegram-ui` blocks by default for substantive replies, such as tables for comparisons and buttons for choices. Mini App buttons open existing HTTPS web apps in private Bot chats. Reply buttons work in poll and realtime modes.
 > **Media and maps**: Image attachments are grouped into Telegram albums. Rich replies support maps, embedded files and photos or MP4 in a `collage` or `slideshow`.
 > **Widgets and checklists**: Private chats support self-contained HTML widgets. Set `business_connection_id` for native Business checklists. Private chats can otherwise use a checklist widget whose state stays on the device.
-> **Follow-up**: Set `[connectors.my_telegram.follow_up]` with `enabled = true` to opt this chat into proactive research based on recent conversations. Notices use the Telegram rich-reply prompt. Existing `kage cron run <dir>` ticks only dispatch due checks.
+> **Follow-up**: Set `[connectors.my_telegram.follow_up]` with `enabled = true` to opt this chat into proactive research based on recent conversations. Notices use the Telegram rich-reply prompt. The existing `kage cron run <dir>` runs due checks and resumes saved notices. See `kage runs show <id>` for the delivery result.
 > **Artifacts**: Connector-aware runs export `KAGE_ARTIFACT_DIR` as a workspace-local staging directory (for example `.kage/tmp/connector-artifacts/<run_id>`). Incoming connector attachments are downloaded to `KAGE_ARTIFACT_DIR/incoming` for that run, and Telegram uploads every top-level file left in `KAGE_ARTIFACT_DIR` with the text reply or task notification, so leave only the intended final deliverables there and delete source Markdown/Marp/HTML, downloaded images, and other intermediate assets unless the user explicitly asked for them.
 > **Long-running requests**: From connector chat, use `kage dispatch --name <label> --prompt <instructions>` for detached one-off agent work. The child inherits the DB-anchored agent and uses a verified COMPLETE / CONTINUE / BLOCKED contract. Pending remote work continues in the same run for up to three provider turns; unresolved work is never reported as successful completion.
 """

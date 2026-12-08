@@ -6,6 +6,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import contextmanager
+from contextvars import ContextVar
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -45,6 +46,12 @@ from .telegram_ui import (
     parse_ui,
     plain_text,
     rich_blocks,
+)
+
+# For one outbound text/rich notice, collect the disposition of each request.
+# None includes accepted or uncertain requests, which rule out replaying the whole notice.
+_delivery_rejections: ContextVar[list[int | None] | None] = ContextVar(
+    "telegram_delivery_rejections", default=None
 )
 
 LONG_POLL_TIMEOUT = 50
@@ -734,12 +741,13 @@ class TelegramConnector(BaseConnector):
     def send_message(self, payload):
         if not self.config.bot_token or not self.config.chat_id:
             return ConnectorDelivery(
-                errors=["Telegram bot_token and chat_id are required."]
+                errors=["Telegram bot_token and chat_id are required."],
+                definitively_rejected=True,
             )
         message = normalize_connector_message(payload)
         target = None
+        metadata = load_run_metadata(message.run_id) if message.run_id else {}
         if message.run_id:
-            metadata = load_run_metadata(message.run_id)
             if "dispatch" in metadata:
                 agent_name = self._resolve_agent_name()
                 source = self._dispatch_history_origin(metadata, agent_name)
@@ -756,14 +764,27 @@ class TelegramConnector(BaseConnector):
                     thread_id=source.get("message_thread_id"),
                     is_private=chat_id.isdecimal() and int(chat_id) > 0,
                 )
-        delivery = self._post_reply(
-            ConnectorMessage(
-                text=clean_ai_reply(message.text),
-                attachments=list(message.attachments),
-                run_id=message.run_id,
-            ),
-            **({"target": target} if target is not None else {}),
+        rejections = []
+        tracking = _delivery_rejections.set(
+            rejections if not message.attachments else None
         )
+        try:
+            delivery = self._post_reply(
+                ConnectorMessage(
+                    text=clean_ai_reply(message.text),
+                    attachments=list(message.attachments),
+                    run_id=message.run_id,
+                ),
+                target=target,
+                log_after_delivery="follow_up" in metadata,
+            )
+        finally:
+            _delivery_rejections.reset(tracking)
+        if not delivery.posted_message_id and rejections and None not in rejections:
+            delivery.definitively_rejected = True
+            delivery.retry_after = (
+                max(value for value in rejections if value is not None) or None
+            )
         self._write_delivery_metadata(message.run_id, delivery)
         if target is not None:
             posted_id = delivery.posted_message_id
@@ -949,17 +970,32 @@ class TelegramConnector(BaseConnector):
     def _read_ui_response(
         request: urllib.request.Request, *, timeout: float
     ) -> dict | None:
+        rejections = _delivery_rejections.get()
+        rejection = None
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = json.loads(response.read())
         except urllib.error.HTTPError as exc:
+            if exc.code == 429 and rejections is not None:
+                rejection = TelegramConnector._retry_after(exc) or 60
+                return None
             exc.close()
-            # These are definitive rejections. A timeout or server failure may
-            # have happened after delivery, so avoid retrying as a new message.
-            return {"ok": False} if exc.code in (400, 403, 404, 413) else None
+            # Preserve format fallback for the existing definitive rejections.
+            if exc.code in (400, 403, 404, 413):
+                rejection = 0
+                return {"ok": False}
+            if exc.code == 401:
+                rejection = 0
+            return None
         except (OSError, HTTPException, ValueError):
             return None
-        return data if isinstance(data, dict) else None
+        else:
+            if TelegramConnector._ui_rejected(data if isinstance(data, dict) else None):
+                rejection = 0
+            return data if isinstance(data, dict) else None
+        finally:
+            if rejections is not None:
+                rejections.append(rejection)
 
     @staticmethod
     def _ui_message_id(response: dict | None) -> str | None:
@@ -1466,6 +1502,7 @@ class TelegramConnector(BaseConnector):
         *,
         ui: list[Part] | None = None,
         target: ReplyTarget | None = None,
+        log_after_delivery: bool = False,
     ) -> ConnectorDelivery:
         payload = normalize_connector_message(message)
         text = payload.text
@@ -1479,6 +1516,12 @@ class TelegramConnector(BaseConnector):
         ):
             ui = [text]
 
+        history_text = (
+            "\n\n".join(plain_text(part) for part in ui) if ui is not None else text
+        )
+        if not log_after_delivery:
+            self._log_history("Assistant", history_text, run_id=payload.run_id)
+
         used: set[ConnectorAttachment] = set()
         if ui is not None:
             if target is None:
@@ -1490,15 +1533,11 @@ class TelegramConnector(BaseConnector):
                     thread_id=None,
                     is_private=is_private,
                 )
-            self._log_history(
-                "Assistant",
-                "\n\n".join(plain_text(part) for part in ui),
-                run_id=payload.run_id,
-            )
             used = self._send_reply_parts(ui, target, delivery, attachments)
         elif text:
-            self._log_history("Assistant", text, run_id=payload.run_id)
             self._send_plain_text(text, target, delivery)
+        if log_after_delivery and delivery.posted_message_id:
+            self._log_history("Assistant", history_text, run_id=payload.run_id)
 
         remaining = [
             (attachment, None) for attachment in attachments if attachment not in used
@@ -1530,28 +1569,10 @@ class TelegramConnector(BaseConnector):
 
     def _send_text_chunk(self, text: str) -> str | None:
         """Send a single message chunk to Telegram. Returns the posted message ID."""
-        url = f"{self.api_base}/sendMessage"
-        payload = {"chat_id": self.config.chat_id, "text": text}
-
-        data = json.dumps(payload).encode()
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "kage-connector",
-            },
-            method="POST",
+        response = self._post_ui_json(
+            "sendMessage", {"chat_id": self.config.chat_id, "text": text}
         )
-
-        try:
-            with urllib.request.urlopen(req) as response:
-                res_data = json.loads(response.read().decode())
-                if res_data.get("ok"):
-                    return str(res_data.get("result", {}).get("message_id"))
-        except Exception:
-            pass
-        return None
+        return self._ui_message_id(response)
 
     def _send_attachment(
         self,

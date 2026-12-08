@@ -34,6 +34,8 @@ class ConnectorDelivery:
     uploaded_attachments: list[ConnectorAttachment] = field(default_factory=list)
     skipped_attachments: list[ConnectorAttachment] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    definitively_rejected: bool = False
+    retry_after: int | None = None
 
     def to_metadata(self) -> dict[str, object]:
         return {
