@@ -358,7 +358,7 @@ Follow-up is off by default. Add the following table to an existing connector to
 enabled = true
 ```
 
-Follow-up uses conversations received after opt-in. The existing `kage cron run <dir>` dispatches due research after six hours of user inactivity. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Each connector can send at most one proactive message per twenty-four hours. Research appears in `kage runs`.
+Follow-up uses conversations received after opt-in. The existing `kage cron run <dir>` checks new conversations after six hours of user inactivity, regardless of when the previous notice was sent. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Research appears in `kage runs`.
 
 Pending notices survive a restart and are dropped if a new message arrives before delivery begins. Telegram rate-limit rejections are retried after the indicated delay. Deliveries that Telegram may already have accepted are recorded as uncertain and are never replayed. Use `kage runs show <id>` to see the delivery result.
 

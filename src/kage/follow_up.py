@@ -136,7 +136,6 @@ class State(BaseModel):
     last_user_at: float
     generation: int = 0
     pending_notice: PendingNotice | None = None
-    last_notice_at: float = 0
     delivered_changes: dict[str, list[str]] = Field(default_factory=dict)
     uncertain_changes: dict[str, list[str]] = Field(default_factory=dict)
     consumed_facts: list[NoticeFact] = Field(default_factory=list)
@@ -157,7 +156,6 @@ class State(BaseModel):
         return max(
             min(due),
             self.last_user_at + INITIAL_DELAY,
-            self.last_notice_at + DAY,
             self.retry_at,
         )
 
@@ -491,9 +489,6 @@ def _finish_notice(state: State, pending: PendingNotice, outcome: str) -> None:
         if fingerprint := pending.message_fingerprint:
             bodies = state.consumed_bodies.setdefault(pending.topic_key, {})
             bodies[fingerprint] = bodies.get(fingerprint, False) or pending.fact is None
-        notice_at = pending.started_at if outcome == "delivery_unknown" else time.time()
-        if notice_at is not None:
-            state.last_notice_at = max(state.last_notice_at, notice_at)
     state.pending_notice = None
 
 
@@ -697,19 +692,22 @@ def tick(project_dir: Path | None = None) -> None:
     try:
         with closing(_connect()) as conn:
             candidates = []
+            now = time.time()
             for name, settings in _filter_for_agent(config, enabled):
                 connector = _build_connector(name, settings)
                 if connector is None or not _destination(connector):
                     continue
                 agent = get_agent_for_connector(config, name, settings)
                 scope = _scope(connector, agent.name)
-                row = conn.execute(
-                    """SELECT next_at FROM connector_follow_ups
-                       WHERE scope = ? AND next_at <= ?""",
-                    (scope, time.time()),
-                ).fetchone()
-                if row is not None:
-                    candidates.append((row[0], scope, connector, agent))
+                # Existing rows may cache deadlines based on the old notice cooldown.
+                try:
+                    _, state = _load(conn, scope)
+                except ValidationError:
+                    print(f"[kage] Invalid follow-up state for {name}.")
+                    continue
+                next_at = state.next_at() if state is not None else None
+                if next_at is not None and next_at <= now:
+                    candidates.append((next_at, scope, connector, agent))
             if not candidates:
                 return
             _, scope, connector, agent = min(candidates, key=lambda item: item[:2])
