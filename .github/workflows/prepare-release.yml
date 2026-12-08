@@ -18,6 +18,9 @@ jobs:
   prepare:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
     outputs:
       release_requested: ${{ steps.release_requested.outputs.value }}
       release_tag: ${{ steps.plan.outputs.tag }}
@@ -59,16 +62,6 @@ jobs:
       - name: Skip when no merged PR needs a release
         if: steps.labels.outputs.release_label == ''
         run: echo "Skipping release because no merged PRs since the last tag have a release label."
-
-      - name: Check release token
-        if: steps.labels.outputs.release_label != ''
-        env:
-          RELEASE_GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
-        run: |
-          if [ -z "${RELEASE_GITHUB_TOKEN}" ]; then
-            echo "::error::Missing RELEASE_GITHUB_TOKEN secret."
-            exit 1
-          fi
 
       - name: Mark release requested
         if: steps.labels.outputs.release_label != ''
@@ -128,10 +121,10 @@ jobs:
         if: steps.labels.outputs.release_label != ''
         env:
           RELEASE_TAG: ${{ steps.plan.outputs.tag }}
-          RELEASE_GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git push --atomic "https://x-access-token:${RELEASE_GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-            HEAD:refs/heads/main "refs/tags/$RELEASE_TAG"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --atomic origin HEAD:refs/heads/main "refs/tags/$RELEASE_TAG"
 
   publish:
     needs: prepare
