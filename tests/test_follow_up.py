@@ -2,6 +2,7 @@ import io
 import json
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import closing
 from threading import Event
 from unittest.mock import MagicMock
 
@@ -122,6 +123,41 @@ def test_uses_user_post_as_anchor_and_sends_only_significant_changes(setup_follo
     now[0] += 3 * follow_up.DAY
     follow_up.tick()
     send.assert_called_once()
+
+
+def test_recent_notice_does_not_delay_new_conversation_with_legacy_state(
+    setup_follow_up,
+):
+    now, _, connector, generate, send = setup_follow_up
+    posted_at = now[0]
+    connector._record_follow_up_message("researcher", "t1", posted_at, "掃除機の比較")
+    last_notice = posted_at - follow_up.HOUR
+
+    scope = follow_up._scope(connector, "researcher")
+    with closing(follow_up._connect()) as db, db:
+        _, state = follow_up._load(db, scope)
+        legacy_state = state.model_dump() | {"last_notice_at": last_notice}
+        db.execute(
+            "UPDATE connector_follow_ups SET next_at = ?, state = ? WHERE scope = ?",
+            (last_notice + follow_up.DAY, json.dumps(legacy_state), scope),
+        )
+
+    now[0] += follow_up.INITIAL_DELAY - 1
+    follow_up.tick()
+    generate.assert_not_called()
+
+    notice_message = "条件に合う掃除機の新型が発売されました。"
+    generate.return_value = research_result(
+        [{"key": "vacuum", "context": "軽い掃除機", "source_id": "t1"}],
+        {"topic_key": "vacuum", "change_key": "new model", "message": notice_message},
+    )
+    now[0] += 1
+    follow_up.tick()
+
+    generate.assert_called_once()
+    send.assert_called_once()
+    assert send.call_args.args[0].text == notice_message
+    assert read_state(connector).next_at() == now[0] + follow_up.DAY
 
 
 def test_telegram_follow_up_uses_connector_prompt_and_posts_rich_notice(
