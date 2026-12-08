@@ -168,6 +168,8 @@ Follow-up uses ordinary connector prompts. Return a notice when verified develop
 
 Pending notices are saved across restarts. New incoming messages cancel pending notices before sending begins. Telegram rate limits are retried, while uncertain deliveries appear in run metadata and are never automatically resent.
 
+Use stable subject identifiers, attributes, values, and units in the notice fact so the scheduler can suppress repeated facts across rewrites.
+
 
 ## Isolated Linux agents
 

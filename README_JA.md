@@ -362,6 +362,8 @@ enabled = true
 
 送信待ちの通知は再起動後も引き継がれ、送信開始前に新着投稿を受け取った場合は取り消されます。Telegram が送信数の制限で拒否した場合は指定された待ち時間のあとに再試行します。受理されたか不明な通知はその状態を記録し、自動で再送しません。送信結果は `kage runs show <id>` で確認できます。
 
+自発調査の通知は、商品・変更項目・値などから同じ進展かを照合します。Telegram では、同じ会話内の通知送信と新着投稿の保存に順序を付けます。
+
 ## Linux で agent を分離する
 
 プロジェクトの `.kage/config.toml` に `[container]` を置きます。`build = "."` でルートの `Dockerfile` を使うか、用意済みの `image` を指定できます。ビルドする場合は `kage container build .` を実行してから、`kage cron install . --container` でホストに毎分の実行を登録します。元のプロジェクトが `/workspace` にマウントされ、リアルタイムリスナーは常駐コンテナ内で動きます。agent ごとに OS の権限を分ける場合は専用の Linux ユーザーを割り当てます。[Linux コンテナの設定ガイド](docs/linux-agent-containers.md)
