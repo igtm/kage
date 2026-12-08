@@ -360,6 +360,8 @@ enabled = true
 
 Follow-up uses conversations received after opt-in. The existing `kage cron run <dir>` dispatches due research after six hours of user inactivity. Rechecks are spaced one, three, seven, fourteen, then thirty days apart, repeating every thirty days. Renewed interest restarts the cadence for that topic, and resolved topics close. Each connector can send at most one proactive message per twenty-four hours. Research appears in `kage runs`.
 
+Pending notices survive a restart and are dropped if a new message arrives before delivery begins. Telegram rate-limit rejections are retried after the indicated delay. Deliveries that Telegram may already have accepted are recorded as uncertain and are never replayed. Use `kage runs show <id>` to see the delivery result.
+
 ## Isolated Linux agents
 
 Store `[container]` in the project's `.kage/config.toml`. Each project can use the root `Dockerfile` with `build = "."` or specify a prebuilt `image`. Use `kage container build .` for an explicit build, then `kage cron install . --container` to register its one-minute host schedule. The project directory is bind-mounted at `/workspace` and its realtime listeners run in the persistent container. Use a dedicated Linux user for each agent that needs an OS-level boundary. See the [Linux container guide](docs/linux-agent-containers.md).

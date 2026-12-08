@@ -1,9 +1,11 @@
+import io
 import json
+import urllib.error
 from unittest.mock import MagicMock
 
 import pytest
 
-from kage import follow_up
+from kage import follow_up, runs
 from kage.config import AgentConfig, GlobalConfig, follow_up_enabled
 from kage.connector_payload import ConnectorDelivery
 from kage.connectors.runner import _build_connector
@@ -37,8 +39,9 @@ def setup_follow_up(tmp_path, monkeypatch):
     )
     connector = _build_connector("my_telegram", config.connectors["my_telegram"])
     monkeypatch.setattr(follow_up, "KAGE_DB_PATH", tmp_path / "kage.db")
+    monkeypatch.setattr(runs, "KAGE_LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(follow_up.time, "time", lambda: now[0])
-    monkeypatch.setattr(follow_up, "get_global_config", lambda: config)
+    monkeypatch.setattr(follow_up, "get_global_config", lambda **_: config)
     monkeypatch.setattr(follow_up, "build_full_system_prompt", lambda *_, **__: "")
     generate = MagicMock()
     monkeypatch.setattr(follow_up, "generate_logged_chat_reply", generate)
@@ -319,6 +322,155 @@ def test_new_post_during_research_discards_stale_work_and_error_waits(setup_foll
     now[0] += 60
     follow_up.tick()
     assert generate.call_count == 2
+
+
+def queue_example(fixture):
+    now, _, connector, generate, _ = fixture
+    connector._record_follow_up_message("researcher", "t1", now[0], "掃除機を検討")
+    now[0] += follow_up.INITIAL_DELAY
+    generate.return_value = research_result(
+        [{"key": "vacuum", "context": "値下がり", "source_id": "t1"}],
+        {
+            "topic_key": "vacuum",
+            "change_key": "price-drop",
+            "message": "値下がりしました。",
+            "source_id": "t1",
+        },
+    )
+
+    generate.return_value["run_id"] = "follow-up-run"
+
+
+@pytest.mark.parametrize("new_post", [False, True])
+def test_committed_notice_survives_stop_before_claim(
+    setup_follow_up, monkeypatch, new_post
+):
+    queue_example(setup_follow_up)
+    now, _, connector, generate, send = setup_follow_up
+    deliver = follow_up._deliver_pending
+
+    def stop_after_queue(*args):
+        if read_state(connector).pending_notice:
+            raise SystemExit
+        return deliver(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(follow_up, "_deliver_pending", stop_after_queue)
+        with pytest.raises(SystemExit):
+            follow_up.tick()
+    send.assert_not_called()
+    assert read_state(connector).pending_notice.started_at is None
+    assert not read_state(connector).delivered_changes
+    if new_post:
+        connector._record_follow_up_message("researcher", "t2", now[0], "もう買った")
+
+    follow_up.tick()
+    assert read_state(connector).pending_notice is None
+    assert send.call_count == (0 if new_post else 1)
+    generate.assert_called_once()
+
+
+def test_crash_after_claim_never_replays_the_notice(setup_follow_up):
+    queue_example(setup_follow_up)
+    now, _, connector, generate, send = setup_follow_up
+    send.side_effect = SystemExit
+    with pytest.raises(SystemExit):
+        follow_up.tick()
+    assert read_state(connector).pending_notice.started_at == now[0]
+
+    send.side_effect = None
+    follow_up.tick()
+    state = read_state(connector)
+    assert state.pending_notice is None
+    assert not state.delivered_changes
+    assert state.uncertain_changes == {"vacuum": ["price-drop"]}
+    assert runs.load_run_metadata("follow-up-run")["follow_up"] == {
+        "connector": "my_telegram",
+        "due_topics": [],
+        "outcome": "delivery_unknown",
+    }
+
+    result = json.loads(generate.return_value["stdout"])
+    result["topics"][0].pop("source_id")
+    generate.return_value = research_result(result["topics"], result["notice"])
+    now[0] += follow_up.DAY
+    follow_up.tick()
+    assert generate.call_count == 2
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [429, 403, 503])
+def test_plain_telegram_retries_only_confirmed_rate_limit(
+    setup_follow_up, monkeypatch, status
+):
+    queue_example(setup_follow_up)
+    now, _, connector, generate, _ = setup_follow_up
+    monkeypatch.setattr(TelegramConnector, "send_message", telegram_send_message)
+    history = MagicMock()
+    monkeypatch.setattr(TelegramConnector, "_log_history", history)
+    retry_after = 120
+    failure = urllib.error.HTTPError(
+        "https://example.invalid/sendMessage",
+        status,
+        "fixture",
+        {},
+        io.BytesIO(b'{"ok":false,"parameters":{"retry_after":120}}'),
+    )
+    post = MagicMock(
+        side_effect=[failure, io.BytesIO(b'{"ok":true,"result":{"message_id":42}}')]
+    )
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", post)
+
+    follow_up.tick()
+    state = read_state(connector)
+    assert not state.delivered_changes
+    history.assert_not_called()
+    if status == 429:
+        assert state.pending_notice.started_at is None
+        assert state.pending_notice.next_at == now[0] + retry_after
+        now[0] += retry_after - 1
+        follow_up.tick()
+        assert post.call_count == 1
+        now[0] += 1
+        follow_up.tick()
+        assert post.call_count == 2
+        history.assert_called_once()
+        assert read_state(connector).delivered_changes == {"vacuum": ["price-drop"]}
+    else:
+        assert state.pending_notice is None
+        assert bool(state.uncertain_changes) == (status == 503)
+        now[0] += retry_after
+        follow_up.tick()
+        assert post.call_count == 1
+    generate.assert_called_once()
+
+
+def test_partial_telegram_delivery_is_never_replayed(setup_follow_up, monkeypatch):
+    queue_example(setup_follow_up)
+    now, _, connector, generate, _ = setup_follow_up
+    result = json.loads(generate.return_value["stdout"])
+    result["notice"]["message"] = "x" * 5000
+    generate.return_value["stdout"] = json.dumps(result)
+    monkeypatch.setattr(TelegramConnector, "send_message", telegram_send_message)
+    history = MagicMock()
+    monkeypatch.setattr(TelegramConnector, "_log_history", history)
+    post = MagicMock(
+        side_effect=[
+            io.BytesIO(b'{"ok":true,"result":{"message_id":42}}'),
+            urllib.error.HTTPError(
+                "https://example.invalid", 429, "fixture", {}, io.BytesIO(b"{}")
+            ),
+        ]
+    )
+    monkeypatch.setattr("kage.connectors.telegram.urllib.request.urlopen", post)
+
+    follow_up.tick()
+    assert read_state(connector).pending_notice is None
+    assert read_state(connector).delivered_changes == {"vacuum": ["price-drop"]}
+    now[0] += 60
+    follow_up.tick()
+    assert post.call_count == 2
+    history.assert_called_once()
 
 
 def test_opt_out_and_agent_rebinding_do_not_use_old_context(setup_follow_up):
