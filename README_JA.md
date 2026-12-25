@@ -421,7 +421,7 @@ kage memory search <query>                     # 本文の部分一致検索
 memory は task ごとではなく agent 単位、上書き式（最新 state のみ保持、`updated_at` を更新）、agent 実行中は `kage memory` 自体も自 agent 配下に scope されます。かつての task memory（`.kage/memory/<task>/YYYY-MM-DD.json` や `task.json`）は廃止され、install migration が旧 `system_prompt.md` を backup 差替え、旧 memory dir を退避します。
 
 ### macOS launchd
-macOS では、プロジェクトごとに launchd のジョブを登録して毎分起動します。
+macOS では、プロジェクトごとに launchd のジョブを登録して毎分起動します。起動が遅れて予定の分を飛ばしたときは、次の起動で拾って 1 回だけ実行します。拾うのは 5 分未満の遅れだけなので、スリープ中や長いタスクの実行中に過ぎた古い予定は実行しません。停止中や時間帯枠の外では、遅れた予定も実行しません。
 
 `kage runs` は実行履歴ビューです。デフォルトでは `4時間前` のような相対日時付きテーブルで表示し、`--absolute-time` を付けると従来どおり詳細なローカル日時を表示します。`kage logs` は run ごとの raw output viewer で、生ログ本体は `stdout.log`, `stderr.log`, `events.jsonl` として保持されます。`kage logs <task>` は 1 task の最新 run を開き、引数なしの `kage logs` は全 task のログを時系列順に結合して表示します。追従表示は `--follow` または `-f` が使えます。
 
