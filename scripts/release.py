@@ -7,7 +7,6 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
@@ -29,7 +28,6 @@ class ReleasePlan:
     release: bool
     version: str = ""
     tag: str = ""
-    commit_message: str = ""
 
 
 def parse_labels(raw_labels: str) -> list[str]:
@@ -48,17 +46,13 @@ def select_release_label(labels: Iterable[str]) -> str | None:
     return matched_labels[0]
 
 
-def select_pending_release_label(merged_prs: list[dict], since: str) -> str:
-    since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
+def select_pending_release_label(merged_prs: list[dict], commits: set[str]) -> str:
+    """commits に merge commit が含まれる PR から、最も優先度の高い release label を返す。"""
     selected = ""
     selected_priority = 0
 
     for pr in merged_prs:
-        merged_at = pr.get("mergedAt")
-        if not merged_at:
-            continue
-        merged_dt = datetime.fromisoformat(merged_at.replace("Z", "+00:00"))
-        if merged_dt <= since_dt:
+        if (pr.get("mergeCommit") or {}).get("oid") not in commits:
             continue
 
         labels = [label["name"] for label in pr.get("labels", [])]
@@ -120,27 +114,16 @@ def build_release_plan(
         read_project_version(pyproject_path),
         RELEASE_LABELS[release_label],
     )
-    tag = f"v{next_version}"
     return ReleasePlan(
         release=True,
         version=next_version,
-        tag=tag,
-        commit_message=f"release: {tag}",
+        tag=f"v{next_version}",
     )
 
 
 def apply_release_plan(plan: ReleasePlan, pyproject_path: Path) -> None:
     if plan.release:
         update_project_version(pyproject_path, plan.version)
-
-
-def write_github_output(output_path: Path, plan: ReleasePlan) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("a", encoding="utf-8") as handle:
-        handle.write(f"release={'true' if plan.release else 'false'}\n")
-        handle.write(f"version={plan.version}\n")
-        handle.write(f"tag={plan.tag}\n")
-        handle.write(f"commit_message={plan.commit_message}\n")
 
 
 def parse_args() -> argparse.Namespace:
@@ -156,16 +139,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--select-pending-label",
         action="store_true",
-        help="Read merged PR JSON from stdin and print the highest release label after --since.",
+        help="Read merged PR JSON from stdin and print the highest release label among --commits.",
     )
     parser.add_argument(
-        "--since",
-        help="Only consider merged PRs after this ISO timestamp when using --select-pending-label.",
-    )
-    parser.add_argument(
-        "--github-output",
+        "--commits",
         type=Path,
-        help="Path to the GitHub Actions output file.",
+        help="File of unreleased commit SHAs, one per line, for --select-pending-label.",
+    )
+    parser.add_argument(
+        "--print-version",
+        action="store_true",
+        help="Print the current project version without changing it.",
     )
     return parser.parse_args()
 
@@ -173,16 +157,19 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
 
+    if args.print_version:
+        print(read_project_version(args.pyproject))
+        return 0
+
     if args.select_pending_label:
-        if args.since is None:
-            raise ValueError("--since is required with --select-pending-label")
-        print(select_pending_release_label(json.load(sys.stdin), args.since))
+        if args.commits is None:
+            raise ValueError("--commits is required with --select-pending-label")
+        commits = set(args.commits.read_text(encoding="utf-8").split())
+        print(select_pending_release_label(json.load(sys.stdin), commits))
         return 0
 
     plan = build_release_plan(parse_labels(args.labels), args.pyproject)
     apply_release_plan(plan, args.pyproject)
-    if args.github_output is not None:
-        write_github_output(args.github_output, plan)
     return 0
 
 

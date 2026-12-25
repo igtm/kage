@@ -29,6 +29,8 @@
   - `release:minor`: ユーザーが minor を指定した、既存互換を保った新機能、コマンド追加、機能拡張
   - `release:patch`: バグ修正、UX 改善、リリース種別の指定がない互換性を保った新機能や機能拡張
 - `release:major` / `release:minor` / `release:patch` を複数同時に付けてはいけません。
+- release label を付ける PR では、同じ PR の中で version も上げます。`python3 scripts/release.py --labels <付ける label>` と `uv lock` を実行し、`pyproject.toml` と `uv.lock` を commit します。
+- マージすると GitHub Actions が、その version のタグを作って公開します。`main` には push しません。label があるのに version が上がっていないと、Prepare Release は失敗します。
 - 今回のような GitHub Actions 整備、CI/開発環境の調整、rulesync 整備、内部リファクタ、プロダクト挙動に影響しない docs 更新は release label なしで PR を作成します。
 - release label が必要なのにリポジトリに存在しない場合は、PR を閉じる前にその label を作成してから付けます。
 - `gh pr create` や同等のコマンドで PR を作成するときは、release label が必要な変更なら作成時に付けるか、作成直後に必ず追加します。
