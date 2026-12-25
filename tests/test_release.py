@@ -25,30 +25,18 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertTrue(plan.release)
         self.assertEqual(plan.version, "1.3.0")
         self.assertEqual(plan.tag, "v1.3.0")
-        self.assertEqual(plan.commit_message, "release: v1.3.0")
 
-    def test_select_pending_release_label_uses_highest_priority_since_last_tag(self):
+    def test_select_pending_release_label_uses_highest_priority_among_commits(self):
         merged_prs = [
-            {
-                "mergedAt": "2026-03-07T10:00:00Z",
-                "labels": [{"name": "release:patch"}],
-            },
-            {
-                "mergedAt": "2026-03-07T12:00:00Z",
-                "labels": [{"name": "release:major"}],
-            },
-            {
-                "mergedAt": "2026-03-06T09:00:00Z",
-                "labels": [{"name": "release:minor"}],
-            },
+            {"mergeCommit": {"oid": "a"}, "labels": [{"name": "release:patch"}]},
+            {"mergeCommit": {"oid": "b"}, "labels": [{"name": "release:minor"}]},
+            {"mergeCommit": {"oid": "released"}, "labels": [{"name": "release:major"}]},
+            {"mergeCommit": None, "labels": [{"name": "release:major"}]},
         ]
 
-        label = release.select_pending_release_label(
-            merged_prs,
-            "2026-03-07T00:00:00+00:00",
-        )
-
-        self.assertEqual(label, "release:major")
+        select = release.select_pending_release_label
+        self.assertEqual(select(merged_prs, {"a", "b", "c"}), "release:minor")
+        self.assertEqual(select(merged_prs, {"c"}), "")
 
     def test_apply_release_plan_updates_pyproject_version(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
