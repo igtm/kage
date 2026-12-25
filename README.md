@@ -421,7 +421,7 @@ kage memory search <query>                    # substring search across bodies
 Memory is scoped per agent (not per task), overwrite-style (latest state only, `updated_at` is refreshed), and `kage memory` commands are themselves scoped to the current agent when run from within an agent context. The previous per-task memory system (`.kage/memory/<task>/YYYY-MM-DD.json` and `task.json`) has been removed; the install migration backs up and replaces legacy `system_prompt.md` files and archives legacy memory directories.
 
 ### macOS launchd
-Each project is registered as a separate one-minute launchd job on macOS.
+Each project is registered as a separate one-minute launchd job on macOS. If a delayed launch skips a scheduled minute, the next one catches up and runs the task once. It looks back less than 5 minutes, so schedules missed during sleep or a longer-running task are not replayed. Catch-up runs never start while the task is suspended or outside its time window.
 
 `kage runs` is the run-history view. By default it shows a compact table with relative timestamps like `4h ago`; add `--absolute-time` to show detailed local timestamps again. `kage logs` is the raw-output viewer backed by per-run log files (`stdout.log`, `stderr.log`, `events.jsonl`). `kage logs <task>` opens the latest run for one task, while bare `kage logs` merges all task logs in chronological order. Use `--follow` or `-f` to keep tailing appended output.
 

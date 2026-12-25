@@ -27,7 +27,7 @@ description: Autonomous AI Project Agent & Cron Task Runner. Orchestrates repeti
 - `kage exec -p "<instructions>"` — Execute once synchronously in the current directory without a task file or project registration. Uses existing project/default/built-in agent and provider resolution. Answer goes to stdout, run ID and diagnostics to stderr; inspect with `kage runs` / `kage logs --run <run_id>`. Failure exits nonzero; Ctrl+C stops the provider and exits 130. Human-shell use only; agent-run calls are rejected. No JSON or stdin mode.
 - `kage run <task>` — Execute a specific task immediately; add `--force` to bypass suspension.
 - `kage compile <task>` — Compile a prompt task into a sibling `.lock.sh` override.
-- `kage cron run <dir>` — Execute the scheduler loop once (used by cron/launchd).
+- `kage cron run <dir>` — Execute the scheduler loop once (used by cron/launchd). If a delayed launch skips a scheduled minute, the next one catches up and runs the task once. It looks back less than 5 minutes, so schedules missed during sleep or a longer-running task are not replayed. Catch-up runs never start while the task is suspended or outside its time window.
 - `kage runs` — List execution runs in a relative-time table; add `--absolute-time` for detailed timestamps.
 - `kage dispatch --name <label> --prompt <instructions>` — From a connector run, start detached one-off agent work and return its run ID immediately. Use this for lengthy ad-hoc connector requests that do not have a task file. The worker uses a verified COMPLETE / CONTINUE / BLOCKED contract and can continue pending remote work in the same run for up to three provider turns.
 - `kage runs show <exec_id>` — Inspect run metadata and log paths.

@@ -735,6 +735,7 @@ def test_cron_invokes_follow_up_after_connector_poll(monkeypatch, tmp_path):
     from kage import scheduler
 
     order = []
+    monkeypatch.setattr("kage.config.KAGE_GLOBAL_DIR", tmp_path / "global")
     monkeypatch.setattr(scheduler, "get_global_config", lambda **_: GlobalConfig())
     monkeypatch.setattr(
         "kage.connectors.runner.run_connectors", lambda project: order.append(("poll", project))

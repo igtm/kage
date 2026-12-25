@@ -50,7 +50,7 @@ graph TD
 `kage` itself does not run as a persistent background process (daemon) that consumes memory. Instead, it is invoked on-demand by OS standard tools like `cron` (Linux) or `launchd` (macOS) once a minute.
 
 - **`kage cron install <dir>`** registers a one-minute OS schedule for that project. With `--container`, the host invokes `kage cron run-in-container <dir>`, which runs `kage cron run /workspace` in a persistent rootless Podman container.
-- **Stateless Design**: Upon each execution, it evaluates the current context (`.kage/tasks` and `config.toml`). If a task needs to be run, it calls the AI engine. Once finished, the process exits.
+- **Stateless Design**: Upon each execution, it evaluates the current context (`.kage/tasks` and `config.toml`). If a task needs to be run, it calls the AI engine. Once finished, the process exits. Only the time of the previous launch is kept. If a delayed launch skips a scheduled minute, the next one catches up and runs the task once. It looks back less than 5 minutes, so schedules missed during sleep or a longer-running task are not replayed. Catch-up runs never start while the task is suspended or outside its time window.
 
 ### 2. Connectors
 
